@@ -63,7 +63,8 @@ _MESSAGE_EVENTS = {"new-message", "message", "updated-message"}  # webhook event
 _PHONE_RE = re.compile(r"\+?\d{7,15}")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 _PAGINATION_SUFFIX_RE = re.compile(r"\s*\(\d+/\d+\)$")
-_ADDRESS_RE = re.compile(r"^\+\d+")
+# A complete E.164 number: a prefix match accepted redaction masks like ``+155****1111``.
+_ADDRESS_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 
 _GUID_CACHE_SIZE = 500  # LRU cap for resolved chat-GUID lookups
 _LOCAL_HOSTS = {"0.0.0.0", "127.0.0.1", "localhost", "::"}
@@ -153,6 +154,10 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         self._private_api_enabled: Optional[bool] = None
         self._helper_connected: bool = False
         self._guid_cache: OrderedDict[str, str] = OrderedDict()
+        # Set only when THIS instance registered the inbound webhook; a send-only instance must
+        # leave the running gateway's registration (and runtime status) alone.
+        self._webhook_registered: bool = False
+        self._send_only: bool = False
 
     # --- API helpers ---
 
@@ -214,11 +219,11 @@ class BlueBubblesAdapter(BasePlatformAdapter):
 
     # --- Lifecycle ---
 
-    async def connect(self, *, is_reconnect: bool = False) -> bool:
+    async def _open_rest_client(self) -> bool:
+        """Open the REST client and probe the server; binds nothing."""
         if not self.server_url or not self.password:
             logger.error("[bluebubbles] BLUEBUBBLES_SERVER_URL and BLUEBUBBLES_PASSWORD are required")
             return False
-        from aiohttp import web
         # Tighter keepalive so idle CLOSE_WAIT drains promptly.
         # See #18451.
         from gateway.platforms._http_client_limits import platform_httpx_limits
@@ -235,6 +240,19 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             logger.error("[bluebubbles] cannot reach server at %s: %s", self.server_url, _safe_error(exc, self.server_url))
             await self._close_client()
             return False
+        return True
+
+    async def connect_send_only(self) -> bool:
+        """Connect for outbound sends only: no webhook listener, no webhook registration, no
+        runtime-status writes. Used out of process while a gateway may own the webhook port."""
+        self._send_only = True
+        return await self._open_rest_client()
+
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        self._send_only = False
+        if not await self._open_rest_client():
+            return False
+        from aiohttp import web
         # client_max_size makes aiohttp enforce the cap on every read path, incl. chunked requests
         # with no Content-Length.
         # Explicit body cap: BlueBubbles webhook events are small JSON (or form-encoded) payloads.
@@ -254,6 +272,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             logger.info("[bluebubbles] webhook listening on http://%s:%s%s", self.webhook_host, self.webhook_port,
                         self.webhook_path)
         await self._register_webhook()  # the server only sends events to webhooks registered via its API
+        self._webhook_registered = True
         # Plugin-registered native handlers (ctx.register_platform_handler).
         self._wire_plugin_handlers(None)
         return True
@@ -264,12 +283,15 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             self.client = None
 
     async def disconnect(self) -> None:
-        await self._unregister_webhook()
+        if self._webhook_registered:  # a send-only instance must not drop the gateway's webhook
+            await self._unregister_webhook()
+            self._webhook_registered = False
         await self._close_client()
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
-        self._mark_disconnected()
+        if not self._send_only:
+            self._mark_disconnected()
 
     @property
     def _webhook_url(self) -> str:
@@ -394,6 +416,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         for chunk in chunks:
             guid = await self._resolve_chat_guid(chat_id)
             if not guid:
+                if "****" in chat_id:  # a redaction mask, not an address: never create a chat for it
+                    return SendResult(success=False, error="BlueBubbles chat target looks redacted (contains ****)")
                 if self._private_api_enabled and ("@" in chat_id or _ADDRESS_RE.match(chat_id)):  # address → new chat
                     return await self._create_chat_for_handle(chat_id, chunk)
                 return SendResult(success=False, error=f"BlueBubbles chat not found for target: {chat_id}")
@@ -687,7 +711,9 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
         return send_error("BlueBubbles requirements not met (need aiohttp + httpx).")
     try:
         adapter = BlueBubblesAdapter(PlatformConfig(extra=dict(getattr(pconfig, "extra", None) or {})))
-        if not await adapter.connect():
+        # Send-only: a full connect() would bind the webhook port a running gateway owns, and its
+        # disconnect() would unregister the gateway's webhook.
+        if not await adapter.connect_send_only():
             return send_error("BlueBubbles: failed to connect to server")
         try:
             result = await adapter.send(chat_id, message)
