@@ -321,12 +321,12 @@ class TestBlueBubblesAttachmentSend:
 
 
 class TestBlueBubblesWebhookUrl:
-    """_webhook_url property normalises local hosts to 'localhost'."""
+    """_webhook_url property normalises local hosts to the IPv4 loopback."""
 
     def test_default_host(self, monkeypatch):
         adapter = _make_adapter(monkeypatch)
-        # Default webhook_host is 0.0.0.0 → normalized to localhost
-        assert "localhost" in adapter._webhook_url
+        # Default webhook_host is 0.0.0.0 → normalized to 127.0.0.1
+        assert "127.0.0.1" in adapter._webhook_url
         assert str(adapter.webhook_port) in adapter._webhook_url
         assert adapter.webhook_path in adapter._webhook_url
 
@@ -498,7 +498,7 @@ class TestBlueBubblesTimeoutErrorNormalization:
             return "iMessage;+;chat-123"
         monkeypatch.setattr(adapter, "_resolve_chat_guid", fake_resolve)
 
-        async def fake_api_post(path, payload):
+        async def fake_api_post(path, payload, **_kwargs):
             raise httpx.ReadTimeout("")
         monkeypatch.setattr(adapter, "_api_post", fake_api_post)
 
@@ -538,7 +538,7 @@ class TestBlueBubblesTimeoutErrorNormalization:
             return "iMessage;+;chat-123"
         monkeypatch.setattr(adapter, "_resolve_chat_guid", fake_resolve)
 
-        async def fake_api_post(path, payload):
+        async def fake_api_post(path, payload, **_kwargs):
             raise RuntimeError("Server error '500 Internal Server Error'")
         monkeypatch.setattr(adapter, "_api_post", fake_api_post)
 
@@ -579,7 +579,7 @@ class TestBlueBubblesErrorTextNeverCarriesThePassword:
             return "iMessage;+;chat-123"
         monkeypatch.setattr(adapter, "_resolve_chat_guid", fake_resolve)
 
-        async def failing_post(path, payload):
+        async def failing_post(path, payload, **_kwargs):
             raise self._status_error(adapter._api_url(path))
         monkeypatch.setattr(adapter, "_api_post", failing_post)
 
