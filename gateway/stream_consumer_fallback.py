@@ -34,7 +34,7 @@ class StreamFallbackMixin:
         try:
             result = await self.adapter.send(
                 chat_id=self.chat_id, content=text, reply_to=reply_to_id,
-                metadata=self._metadata_for_send(final=final, expect_edits=not final))
+                metadata=self._metadata_for_send(final=final, expect_edits=not final, turn_final=final))
         except Exception as e:
             logger.error("Stream send chunk error: %s", e, exc_info=True)
             if await self._uncertain_send_fully_shown(e):
@@ -404,7 +404,7 @@ class StreamFallbackMixin:
         """adapter.send(final metadata) with ONE bounded flood retry; returns the last
         SendResult.  Exceptions propagate (callers decide whether a raise is "ambiguous")."""
         kwargs = dict(chat_id=self.chat_id, content=content,
-                      metadata=self._metadata_for_send(final=True))
+                      metadata=self._metadata_for_send(final=True, turn_final=True))
         if reply_to is not None:
             kwargs["reply_to"] = reply_to
         result = None

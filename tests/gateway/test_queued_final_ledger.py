@@ -181,6 +181,7 @@ async def test_the_queued_final_is_sent_like_the_normal_final():
     assert kwargs["reply_to"] == INBOUND_ID
     assert kwargs["metadata"]["notify"] is True
     assert kwargs["metadata"]["thread_id"] == "topic-7"
+    assert kwargs["metadata"]["is_final"] is True
     assert metadata == {"thread_id": "topic-7"}  # the caller's dict is cloned, not mutated
 
 
@@ -194,7 +195,7 @@ async def test_an_adapter_without_the_base_contract_keeps_the_plain_send():
 
     await _deliver(adapter, metadata={"thread_id": "t"})
 
-    adapter.send.assert_awaited_once_with(CHAT, TEXT, metadata={"thread_id": "t"})
+    adapter.send.assert_awaited_once_with(CHAT, TEXT, metadata={"thread_id": "t", "is_final": True})
     assert _rows() == []
 
 

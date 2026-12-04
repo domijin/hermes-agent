@@ -309,7 +309,8 @@ class StreamTransportMixin:
         stale_ids = self._stale_preview_ids()
         try:
             result = await self.adapter.send(
-                chat_id=self.chat_id, content=text, metadata=self._metadata_for_send(final=True))
+                chat_id=self.chat_id, content=text,
+                metadata=self._metadata_for_send(final=True, turn_final=is_turn_final))
         except Exception as e:
             logger.debug("Fresh-final send failed, falling back to edit: %s", e)
             if not await self._uncertain_send_fully_shown(e):
@@ -400,7 +401,8 @@ class StreamTransportMixin:
                     # A failed send disabled edits: a preview sent now could never be updated and
                     # would stay on screen truncated next to the final reply. Send only the final.
                     return False
-                return await self._first_send(text, finalize=finalize, raw_text=pre_fence_text)
+                return await self._first_send(text, finalize=finalize, raw_text=pre_fence_text,
+                                              is_turn_final=is_turn_final)
             if not self._edit_supported:
                 return False  # edits unsupported; fallback path sends the final
             return await self._edit_existing(text, finalize=finalize, is_turn_final=is_turn_final)
@@ -492,7 +494,7 @@ class StreamTransportMixin:
         return True if await self._send_draft_frame(frame_text) else None
 
     async def _first_send(self, text: str, *, finalize: bool, raw_text: Optional[str] = None,
-                          ) -> bool:
+                          is_turn_final: bool = False) -> bool:
         """First send, threaded to the user's message (correct topic/thread). ``raw_text`` is
         ``text`` before display-only fence closing."""
         if getattr(self, "_egress_declined", False):
@@ -507,7 +509,8 @@ class StreamTransportMixin:
         try:
             result = await self.adapter.send(
                 chat_id=self.chat_id, content=text, reply_to=self._initial_reply_to_id,
-                metadata=self._metadata_for_send(final=finalize, expect_edits=not finalize))
+                metadata=self._metadata_for_send(final=finalize, expect_edits=not finalize,
+                                                 turn_final=finalize and is_turn_final))
         except Exception as exc:
             logger.error("Stream first send error: %s", exc, exc_info=True)
             if await self._uncertain_send_fully_shown(exc):

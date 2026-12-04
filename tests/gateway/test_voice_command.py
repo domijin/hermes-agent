@@ -360,6 +360,7 @@ class TestSendVoiceReply:
             # Final voice reply is notify-worthy (issue #27970 Bug 2):
             # mirrors the final-text path in gateway/platforms/base.py.
             "notify": True,
+            "is_final": True,
         }
 
 

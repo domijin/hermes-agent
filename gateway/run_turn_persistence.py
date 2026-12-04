@@ -22,7 +22,7 @@ from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from storage_user_copy import error_type_name
 from gateway.media_repair import repair_explicit_computer_use_media_paths
-from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
+from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata, _mark_turn_final_metadata
 from gateway.platforms.event import MessageEvent
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
@@ -815,7 +815,8 @@ class GatewayTurnPersistenceMixin:
                 # non-streamed attachments (#144897) — in `important` mode it must still ring.
                 _footer_captioned = await self._deliver_media_from_response(
                     response, event, adapter, footer_line="" if _intentional_silence else _footer_line,
-                    thread_metadata=_mark_notify_metadata(self._event_thread_metadata(event, source)))
+                    thread_metadata=_mark_turn_final_metadata(
+                        _mark_notify_metadata(self._event_thread_metadata(event, source))))
             # An uncertain streamed final is ledgered for marked resend (non-reasoning turns only:
             # when show_reasoning is on, the answer is not streamed, so this turn is not already_sent).
             if response and adapter and agent_result.get("delivery_uncertain"):
