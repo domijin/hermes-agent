@@ -105,6 +105,17 @@ def _normalize_server_url(raw: str) -> str:
     return value.rstrip("/")
 
 
+# Service-prefixed 1:1 chat GUID (``iMessage;-;<addr>``, ``SMS;-;<addr>``); groups use ``;+;``.
+_DM_SERVICE_PREFIX_RE = re.compile(r"^[^;]+;-;")
+
+
+def _normalize_dm_chat_guid(guid: str) -> str:
+    """Rewrite a DM GUID's service prefix to ``any;-;``. BlueBubbles Server 1.9.x stores 1:1 chats
+    as ``any;-;<address>``: a service-prefixed GUID 404s on chat reads and stalls on send. Group
+    GUIDs (``;+;``) and anything else pass through unchanged."""
+    return _DM_SERVICE_PREFIX_RE.sub("any;-;", guid, count=1)
+
+
 def _closed_ext(mime: str, overrides: dict[str, str], fallback: str) -> str:
     """Historical maps were closed: unlisted mimes fall back without consulting mimetypes."""
     return ext_for_mime(mime, overrides=overrides, use_defaults=False, use_mimetypes=False,
@@ -415,13 +426,14 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         """Resolve an email/phone to a chat GUID (raw ``a;-;b`` GUIDs pass through). Matches strictly on
         ``chatIdentifier`` / ``identifier``; participant membership is intentionally NOT a fallback —
         the same contact appears in a 1:1 DM and any number of groups, so a participant match could
-        leak a DM reply into a group thread. ``None`` lets the caller create a fresh DM.
+        leak a DM reply into a group thread. ``None`` lets the caller create a fresh DM. A raw DM GUID's
+        service prefix is normalised to ``any;-;``; group GUIDs pass through unchanged.
 
         See #24157.
         """
         target = (target or "").strip()
         if not target or ";" in target:
-            return target or None
+            return _normalize_dm_chat_guid(target) or None
         if target in self._guid_cache:
             self._guid_cache.move_to_end(target)
             return self._guid_cache[target]
