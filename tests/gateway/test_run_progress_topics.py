@@ -1600,7 +1600,7 @@ async def test_run_agent_queued_message_delivers_first_response_media(monkeypatc
             {
                 "chat_id": "discord-thread",
                 "images": [(f"file://{quote(str(media_path))}", "")],
-                "metadata": {"thread_id": "discord-thread"},
+                "metadata": {"thread_id": "discord-thread", "is_final": True},
             }
         ],
     }
@@ -1641,7 +1641,7 @@ async def test_run_agent_queued_message_delivers_streamed_first_response_media(
         {
             "chat_id": "discord-thread",
             "images": [(f"file://{quote(str(media_path))}", "")],
-            "metadata": {"thread_id": "discord-thread"},
+            "metadata": {"thread_id": "discord-thread", "is_final": True},
         }
     ]
 

@@ -528,7 +528,7 @@ async def deliver_settled(authority, admission_id):
 async def deliver_response(adapter, event, session_key, response):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
     nothing to send, or at least one send that succeeded)."""
-    from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
+    from gateway.platforms.base import _mark_notify_metadata, _mark_turn_final_metadata, _thread_metadata_for_event
     from gateway.profile_scope_prefetch import prefetched_delivery_scopes
     text, ttl = adapter._unwrap_ephemeral(response)
     if not text:
@@ -536,7 +536,7 @@ async def deliver_response(adapter, event, session_key, response):
     results = []
     async with prefetched_delivery_scopes(adapter, event):  # its scope binds read no file on the loop
         extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
-        metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
+        metadata = _mark_turn_final_metadata(_mark_notify_metadata(_thread_metadata_for_event(event)))
         if extracted.text_content:
             await adapter._send_final_text(event, session_key, extracted.text_content,
                                            metadata, ttl > 0, ttl, results.append)

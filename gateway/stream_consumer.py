@@ -271,10 +271,12 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         progress = _redact_for_egress("\n".join(self._tool_progress_lines))
         return "\n\n---\n".join(p for p in (text, progress) if p)
 
-    def _metadata_for_send(self, *, final: bool = False, expect_edits: bool = False) -> dict | None:
+    def _metadata_for_send(self, *, final: bool = False, expect_edits: bool = False,
+                           turn_final: bool = False) -> dict | None:
         """Per-send metadata.  ``final`` → notify=True (Mattermost treats notify-worthy sends
         as final when a broken thread root may fall back flat); ``expect_edits`` keeps
-        editable previews on Telegram's legacy send path."""
+        editable previews on Telegram's legacy send path; ``turn_final`` → is_final=True for a
+        send carrying the turn's answer (never a preview or a tool-boundary preamble)."""
         meta = dict(self.metadata) if self.metadata else {}
         if self._initial_reply_to_id:
             meta["reply_to_message_id"] = self._initial_reply_to_id
@@ -282,6 +284,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             meta["expect_edits"] = True
         if final:
             meta["notify"] = True
+        if turn_final:
+            meta["is_final"] = True
         return meta or None
 
     # Read-only views for the gateway (flag semantics: see _clear_turn_final_flags).
