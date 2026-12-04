@@ -1,0 +1,14 @@
+name: slack-public-channel
+label: Slack (public-channel UX)
+kind: platform
+version: 0.1.0
+description: >
+  Replaces the bundled Slack adapter with a subclass that adds public-channel UX:
+  intermediate output goes ephemerally to configured recipients, and turn-final replies
+  can wait for an ephemeral Approve/Deny click before posting publicly. Per-channel policy
+  via platforms.slack.extra (ephemeral_intermediate_in_channels, ephemeral_recipients,
+  approve_send_in_channels, public_channels, default_channel_policy). Install as a user
+  plugin and enable it in plugins.enabled.
+requires_env:
+  - SLACK_BOT_TOKEN
+  - SLACK_APP_TOKEN
