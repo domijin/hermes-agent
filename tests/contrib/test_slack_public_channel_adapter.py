@@ -1,0 +1,874 @@
+"""Tests for the ``slack_public_channel`` user platform plugin (contrib/plugins/).
+
+The plugin registers the platform name ``slack`` with a ``SlackAdapter`` subclass that adds
+public-channel UX on top of upstream behaviour:
+
+* config readers: ``ephemeral_intermediate_in_channels``, ``ephemeral_recipients``,
+  ``approve_send_in_channels``, ``public_channels``, ``default_channel_policy``;
+* ``_channel_policy`` precedence (approve_send > ephemeral_intermediate > public_channels >
+  default_channel_policy);
+* ``send()`` routing: cron sends stay public, ephemeral intermediates go out via
+  ``chat.postEphemeral``, finals under an approval policy wait for an Approve/Deny click;
+* the ``hermes_send_approve`` / ``hermes_send_deny`` Block Kit handlers registered through
+  ``ctx.register_slack_action_handler``.
+
+Slack ids here are placeholders (``CPUB``, ``UEXAMPLE1``), never real workspace ids.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+_REPO = Path(__file__).resolve().parents[2]
+_CONTRIB_PLUGINS = _REPO / "contrib" / "plugins"
+for _p in (str(_REPO), str(_CONTRIB_PLUGINS)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import plugins.platforms.slack.adapter as _slack_mod
+
+_slack_mod.SLACK_AVAILABLE = True
+
+from gateway.config import PlatformConfig
+from plugins.platforms.slack.adapter import SlackAdapter
+
+import slack_public_channel as _plugin_pkg
+from slack_public_channel import adapter as _plugin_mod
+
+RECIPIENT = "UEXAMPLE1"
+OTHER_RECIPIENT = "UEXAMPLE2"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_adapter(extra=None):
+    """Plugin adapter with mocked Slack internals; ``extra`` populates config.extra."""
+    config = PlatformConfig(enabled=True, token="xoxb-test", extra=extra or {})
+    adapter = _plugin_mod.PublicChannelSlackAdapter(config)
+    adapter._app = MagicMock()
+    adapter._bot_user_id = "U_BOT"
+    adapter._team_clients = {"T1": AsyncMock()}
+    adapter._team_bot_user_ids = {"T1": "U_BOT"}
+    adapter._channel_team = {"CPUB": "T1", "COTHER": "T1"}
+    adapter._pop_slash_context = MagicMock(return_value=None)
+    return adapter
+
+
+async def _click_when_prompted(adapter, action_id, user_id=RECIPIENT):
+    for _ in range(200):
+        if adapter._send_approval_events:
+            break
+        await asyncio.sleep(0.01)
+    (approval_key,) = list(adapter._send_approval_events.keys())
+    await adapter._handle_send_approval_action(
+        ack=AsyncMock(),
+        body={"user": {"id": user_id}},
+        action={"action_id": action_id, "value": approval_key},
+    )
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for var in (
+        "SLACK_EPHEMERAL_INTERMEDIATE_IN_CHANNELS", "SLACK_EPHEMERAL_RECIPIENTS",
+        "SLACK_APPROVE_SEND_IN_CHANNELS", "SLACK_DEFAULT_CHANNEL_POLICY", "SLACK_PUBLIC_CHANNELS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+# ===========================================================================
+# Shape
+# ===========================================================================
+
+def test_adapter_subclasses_upstream_slack_adapter():
+    assert issubclass(_plugin_mod.PublicChannelSlackAdapter, SlackAdapter)
+
+
+# ===========================================================================
+# Config readers
+# ===========================================================================
+
+class TestEphemeralIntermediateChannelsReader:
+    def test_unset_returns_empty(self):
+        assert _make_adapter()._slack_ephemeral_intermediate_in_channels() == set()
+
+    def test_list_form(self):
+        a = _make_adapter({"ephemeral_intermediate_in_channels": ["C1", "C2"]})
+        assert a._slack_ephemeral_intermediate_in_channels() == {"C1", "C2"}
+
+    def test_csv_string(self):
+        a = _make_adapter({"ephemeral_intermediate_in_channels": "C1,C2 , C3"})
+        assert a._slack_ephemeral_intermediate_in_channels() == {"C1", "C2", "C3"}
+
+    def test_env_override_when_unset(self, monkeypatch):
+        monkeypatch.setenv("SLACK_EPHEMERAL_INTERMEDIATE_IN_CHANNELS", "CENV")
+        assert _make_adapter()._slack_ephemeral_intermediate_in_channels() == {"CENV"}
+
+
+class TestEphemeralRecipientsReader:
+    def test_unset_returns_empty_list(self):
+        assert _make_adapter()._slack_ephemeral_recipients() == []
+
+    def test_list_preserves_order(self):
+        a = _make_adapter({"ephemeral_recipients": ["U1", "U2", "U3"]})
+        assert a._slack_ephemeral_recipients() == ["U1", "U2", "U3"]
+
+    def test_csv_string(self):
+        a = _make_adapter({"ephemeral_recipients": "U1, U2"})
+        assert a._slack_ephemeral_recipients() == ["U1", "U2"]
+
+    def test_env_override_when_unset(self, monkeypatch):
+        monkeypatch.setenv("SLACK_EPHEMERAL_RECIPIENTS", "U1,U2")
+        assert _make_adapter()._slack_ephemeral_recipients() == ["U1", "U2"]
+
+
+class TestApproveSendChannelsReader:
+    def test_unset_empty(self):
+        assert _make_adapter()._slack_approve_send_in_channels() == set()
+
+    def test_list_form(self):
+        a = _make_adapter({"approve_send_in_channels": ["CPUB"]})
+        assert a._slack_approve_send_in_channels() == {"CPUB"}
+
+    def test_csv_string(self):
+        a = _make_adapter({"approve_send_in_channels": "CPUB, C2"})
+        assert a._slack_approve_send_in_channels() == {"CPUB", "C2"}
+
+    def test_env_override_when_unset(self, monkeypatch):
+        monkeypatch.setenv("SLACK_APPROVE_SEND_IN_CHANNELS", "CENV")
+        assert _make_adapter()._slack_approve_send_in_channels() == {"CENV"}
+
+
+class TestDefaultChannelPolicyReader:
+    def test_unset_defaults_to_public(self):
+        assert _make_adapter()._slack_default_channel_policy() == "public"
+
+    def test_explicit_ephemeral(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral"})
+        assert a._slack_default_channel_policy() == "ephemeral"
+
+    def test_explicit_ephemeral_with_approval(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval"})
+        assert a._slack_default_channel_policy() == "ephemeral_with_approval"
+
+    def test_whitespace_and_case_normalized(self):
+        a = _make_adapter({"default_channel_policy": "  EPHEMERAL  "})
+        assert a._slack_default_channel_policy() == "ephemeral"
+
+    def test_env_override_when_unset(self, monkeypatch):
+        monkeypatch.setenv("SLACK_DEFAULT_CHANNEL_POLICY", "ephemeral_with_approval")
+        assert _make_adapter()._slack_default_channel_policy() == "ephemeral_with_approval"
+
+    def test_invalid_value_coerced_to_public(self):
+        a = _make_adapter({"default_channel_policy": "nonsense"})
+        assert a._slack_default_channel_policy() == "public"
+
+
+class TestPublicChannelsReader:
+    def test_unset_empty(self):
+        assert _make_adapter()._slack_public_channels() == set()
+
+    def test_list_form(self):
+        a = _make_adapter({"public_channels": ["CPUB", "C2"]})
+        assert a._slack_public_channels() == {"CPUB", "C2"}
+
+    def test_csv_string(self):
+        a = _make_adapter({"public_channels": "CPUB, C2"})
+        assert a._slack_public_channels() == {"CPUB", "C2"}
+
+    def test_env_override_when_unset(self, monkeypatch):
+        monkeypatch.setenv("SLACK_PUBLIC_CHANNELS", "CENV")
+        assert _make_adapter()._slack_public_channels() == {"CENV"}
+
+
+class TestChannelPolicyPrecedence:
+    def test_approve_send_wins(self):
+        a = _make_adapter({
+            "approve_send_in_channels": ["CPUB"],
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "public_channels": ["CPUB"],
+            "default_channel_policy": "ephemeral",
+        })
+        assert a._channel_policy("CPUB") == "ephemeral_with_approval"
+
+    def test_ephemeral_intermediate_second(self):
+        a = _make_adapter({
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "public_channels": ["CPUB"],
+            "default_channel_policy": "public",
+        })
+        assert a._channel_policy("CPUB") == "ephemeral"
+
+    def test_public_channels_third(self):
+        a = _make_adapter({
+            "public_channels": ["CPUB"],
+            "default_channel_policy": "ephemeral_with_approval",
+        })
+        assert a._channel_policy("CPUB") == "public"
+
+    def test_unlisted_falls_to_default(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval"})
+        assert a._channel_policy("COTHER") == "ephemeral_with_approval"
+
+    def test_unlisted_default_unset_is_public(self):
+        assert _make_adapter()._channel_policy("COTHER") == "public"
+
+
+# ===========================================================================
+# _send_ephemeral_to_recipients
+# ===========================================================================
+
+class TestSendEphemeralToRecipients:
+    @pytest.mark.asyncio
+    async def test_calls_post_ephemeral_per_recipient(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT, OTHER_RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+
+        result = await a._send_ephemeral_to_recipients("CPUB", "hello world")
+
+        assert result.success is True
+        assert client.chat_postEphemeral.await_count == 2
+        assert {c.kwargs["user"] for c in client.chat_postEphemeral.await_args_list} == {
+            RECIPIENT, OTHER_RECIPIENT}
+        for c in client.chat_postEphemeral.await_args_list:
+            assert c.kwargs["channel"] == "CPUB"
+            assert c.kwargs["text"]
+
+    @pytest.mark.asyncio
+    async def test_thread_ts_from_metadata(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+
+        await a._send_ephemeral_to_recipients("CPUB", "hi", {"thread_id": "111.222"})
+
+        assert client.chat_postEphemeral.await_args.kwargs["thread_ts"] == "111.222"
+
+    @pytest.mark.asyncio
+    async def test_no_recipients_drops_silently(self):
+        a = _make_adapter()
+        a._team_clients["T1"].chat_postEphemeral = AsyncMock()
+
+        result = await a._send_ephemeral_to_recipients("CPUB", "hello")
+
+        assert result.success is True
+        assert result.error == "no-recipients-configured"
+        a._team_clients["T1"].chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_post_ephemeral_exception_continues(self):
+        """One failing recipient must not block delivery to the others."""
+        a = _make_adapter({"ephemeral_recipients": ["U_FAIL", "U_OK"]})
+
+        async def selective_fail(**kw):
+            if kw.get("user") == "U_FAIL":
+                raise RuntimeError("Slack 500")
+            return {"ok": True}
+
+        a._team_clients["T1"].chat_postEphemeral = AsyncMock(side_effect=selective_fail)
+        result = await a._send_ephemeral_to_recipients("CPUB", "msg")
+        assert result.success is True
+        assert a._team_clients["T1"].chat_postEphemeral.await_count == 2
+
+
+# ===========================================================================
+# _send_await_send_approval + _handle_send_approval_action
+# ===========================================================================
+
+class TestSendApprovalRoundtrip:
+    @pytest.mark.asyncio
+    async def test_prompt_is_block_kit_with_both_buttons(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+
+        await a._send_await_send_approval("CPUB", "msg", timeout=0.05)
+
+        kwargs = client.chat_postEphemeral.await_args.kwargs
+        assert kwargs["user"] == RECIPIENT
+        action_ids = [e["action_id"] for b in kwargs["blocks"] if b["type"] == "actions"
+                      for e in b["elements"]]
+        assert action_ids == ["hermes_send_approve", "hermes_send_deny"]
+
+    @pytest.mark.asyncio
+    async def test_approve_button_returns_true(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        a._team_clients["T1"].chat_postEphemeral = AsyncMock(return_value={"ok": True})
+
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_approve"))
+            t = tg.create_task(a._send_await_send_approval("CPUB", "the message", timeout=2.0))
+        assert t.result() is True
+        assert a._send_approval_events == {}
+        assert a._send_approval_results == {}
+
+    @pytest.mark.asyncio
+    async def test_deny_button_returns_false(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        a._team_clients["T1"].chat_postEphemeral = AsyncMock(return_value={"ok": True})
+
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_deny"))
+            t = tg.create_task(a._send_await_send_approval("CPUB", "the message", timeout=2.0))
+        assert t.result() is False
+
+    @pytest.mark.asyncio
+    async def test_unauthorized_click_ignored(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        a._team_clients["T1"].chat_postEphemeral = AsyncMock(return_value={"ok": True})
+
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_approve", user_id="U_STRANGER"))
+            t = tg.create_task(a._send_await_send_approval("CPUB", "msg", timeout=0.5))
+        assert t.result() is False  # stranger's click ignored -> timeout -> deny
+
+    @pytest.mark.asyncio
+    async def test_no_recipients_denies_by_default(self):
+        a = _make_adapter()
+        a._team_clients["T1"].chat_postEphemeral = AsyncMock()
+        assert await a._send_await_send_approval("CPUB", "msg", timeout=0.1) is False
+        a._team_clients["T1"].chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_timeout_denies(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        a._team_clients["T1"].chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        assert await a._send_await_send_approval("CPUB", "msg", timeout=0.1) is False
+        assert a._send_approval_events == {}
+
+    @pytest.mark.asyncio
+    async def test_approve_click_replaces_buttons_with_confirmation(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        respond = AsyncMock()
+        a._send_approval_events["test-key"] = asyncio.Event()
+
+        await a._handle_send_approval_action(
+            ack=AsyncMock(),
+            body={
+                "user": {"id": RECIPIENT, "name": "approver"},
+                "message": {"blocks": [
+                    {"type": "section", "text": {"type": "mrkdwn", "text": "draft answer"}},
+                ]},
+            },
+            action={"action_id": "hermes_send_approve", "value": "test-key"},
+            respond=respond,
+        )
+
+        respond.assert_awaited_once()
+        kwargs = respond.await_args.kwargs
+        assert kwargs.get("replace_original") is True
+        assert "Approved by approver" in kwargs.get("text", "")
+        section_texts = [b["text"]["text"] for b in kwargs.get("blocks", [])
+                         if b.get("type") == "section"]
+        assert any("draft answer" in t for t in section_texts)
+
+    @pytest.mark.asyncio
+    async def test_deny_click_replaces_buttons_with_deny_confirmation(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        respond = AsyncMock()
+        a._send_approval_events["test-key"] = asyncio.Event()
+
+        await a._handle_send_approval_action(
+            ack=AsyncMock(),
+            body={"user": {"id": RECIPIENT, "name": "approver"}, "message": {"blocks": []}},
+            action={"action_id": "hermes_send_deny", "value": "test-key"},
+            respond=respond,
+        )
+
+        respond.assert_awaited_once()
+        assert respond.await_args.kwargs.get("replace_original") is True
+        assert "Denied by approver" in respond.await_args.kwargs.get("text", "")
+
+    @pytest.mark.asyncio
+    async def test_action_handler_works_without_respond(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        event = asyncio.Event()
+        a._send_approval_events["test-key"] = event
+
+        await a._handle_send_approval_action(
+            ack=AsyncMock(),
+            body={"user": {"id": RECIPIENT}, "message": {"blocks": []}},
+            action={"action_id": "hermes_send_approve", "value": "test-key"},
+        )
+
+        assert event.is_set()
+        assert a._send_approval_results.get("test-key") is True
+
+    @pytest.mark.asyncio
+    async def test_click_on_expired_prompt_is_acked_and_ignored(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        ack = AsyncMock()
+        await a._handle_send_approval_action(
+            ack=ack, body={"user": {"id": RECIPIENT}},
+            action={"action_id": "hermes_send_approve", "value": "gone"},
+        )
+        ack.assert_awaited_once()
+        assert a._send_approval_results == {}
+
+
+# ===========================================================================
+# send() routing
+# ===========================================================================
+
+class TestSendRouting:
+    @pytest.mark.asyncio
+    async def test_ephemeral_channel_does_not_post_public(self):
+        a = _make_adapter({
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock()
+
+        result = await a.send("CPUB", "intermediate progress")
+
+        assert result.success is True
+        client.chat_postMessage.assert_not_awaited()
+        client.chat_postEphemeral.assert_awaited_once()
+        assert client.chat_postEphemeral.await_args.kwargs["user"] == RECIPIENT
+
+    @pytest.mark.asyncio
+    async def test_ephemeral_channel_without_recipients_drops(self):
+        a = _make_adapter({"ephemeral_intermediate_in_channels": ["CPUB"]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock()
+
+        result = await a.send("CPUB", "progress")
+
+        assert result.success is True
+        assert result.message_id is None
+        client.chat_postMessage.assert_not_awaited()
+        client.chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_non_target_channel_falls_through_to_public(self):
+        a = _make_adapter({
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("COTHER", "public message")
+
+        assert result.success is True
+        assert result.message_id == "1.2"
+        client.chat_postMessage.assert_awaited()
+        client.chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_public_policy_delegates_to_upstream_send(self):
+        a = _make_adapter()
+        sentinel = object()
+        with patch.object(SlackAdapter, "send", AsyncMock(return_value=sentinel)) as up:
+            result = await a.send("COTHER", "hi", reply_to="9.9", metadata={"is_final": True})
+        assert result is sentinel
+        up.assert_awaited_once()
+        assert up.await_args.args == ("COTHER", "hi")
+        assert up.await_args.kwargs == {"reply_to": "9.9", "metadata": {"is_final": True}}
+
+    @pytest.mark.asyncio
+    async def test_ignored_channel_is_blocked_before_ephemeral_routing(self):
+        a = _make_adapter({
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+            "ignored_channels": ["CPUB"],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+
+        result = await a.send("CPUB", "progress")
+
+        assert result.success is False
+        client.chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_pending_slash_reply_keeps_upstream_slash_path(self):
+        a = _make_adapter({
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        slash_ctx = {"response_url": "https://example.invalid/r"}
+        a._pop_slash_context = MagicMock(return_value=slash_ctx)
+        a._send_slash_reply = AsyncMock(return_value=MagicMock(success=True))
+        a._team_clients["T1"].chat_postEphemeral = AsyncMock()
+
+        await a.send("CPUB", "slash output")
+
+        a._send_slash_reply.assert_awaited_once()
+        assert a._send_slash_reply.await_args.args[1] is slash_ctx
+        a._team_clients["T1"].chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_approve_channel_final_send_blocks_until_approved_then_posts_public(self):
+        a = _make_adapter({
+            "approve_send_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_approve"))
+            t = tg.create_task(a.send("CPUB", "draft answer", metadata={"is_final": True}))
+        assert t.result().success is True
+        client.chat_postEphemeral.assert_awaited()
+        client.chat_postMessage.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_approve_channel_final_denied_returns_success_no_public_post(self):
+        a = _make_adapter({
+            "approve_send_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_deny"))
+            t = tg.create_task(a.send("CPUB", "draft answer", metadata={"is_final": True}))
+        result = t.result()
+        assert result.success is True
+        assert result.message_id is None
+        assert result.error == "user-denied"
+        client.chat_postMessage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_approve_only_channel_intermediate_posts_public_without_prompt(self):
+        """Legacy: a channel ONLY in approve_send_in_channels posts intermediates publicly."""
+        a = _make_adapter({
+            "approve_send_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("CPUB", "tool progress")
+
+        assert result.success is True
+        client.chat_postEphemeral.assert_not_awaited()
+        client.chat_postMessage.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_channel_in_both_lists_intermediate_routes_ephemeral(self):
+        a = _make_adapter({
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "approve_send_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("CPUB", "tool progress")
+
+        assert result.success is True
+        client.chat_postEphemeral.assert_awaited()
+        client.chat_postMessage.assert_not_awaited()
+        assert not a._send_approval_events
+
+    @pytest.mark.asyncio
+    async def test_channel_in_both_lists_approved_final_posts_public(self):
+        a = _make_adapter({
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "approve_send_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_approve"))
+            t = tg.create_task(a.send("CPUB", "the final answer", metadata={"is_final": True}))
+        assert t.result().success is True
+        client.chat_postMessage.assert_awaited()
+        assert client.chat_postEphemeral.await_count == 1  # the prompt only
+
+
+class TestDefaultPolicyFallThroughRouting:
+    @pytest.mark.asyncio
+    async def test_default_unset_unlisted_posts_public(self):
+        a = _make_adapter({
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("COTHER", "hello unlisted")
+
+        assert result.success is True
+        client.chat_postMessage.assert_awaited()
+        client.chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_default_public_unlisted_posts_public(self):
+        a = _make_adapter({"default_channel_policy": "public", "ephemeral_recipients": [RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("COTHER", "hello")
+
+        assert result.success is True
+        client.chat_postMessage.assert_awaited()
+        client.chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_default_ephemeral_unlisted_posts_ephemeral(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral", "ephemeral_recipients": [RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock()
+
+        result = await a.send("COTHER", "hello")
+
+        assert result.success is True
+        assert client.chat_postEphemeral.await_args.kwargs["user"] == RECIPIENT
+        client.chat_postMessage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_default_approval_final_send_prompts_then_posts_public(self):
+        a = _make_adapter({
+            "default_channel_policy": "ephemeral_with_approval",
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_approve"))
+            t = tg.create_task(a.send("COTHER", "draft answer", metadata={"is_final": True}))
+        assert t.result().success is True
+        client.chat_postEphemeral.assert_awaited()
+        client.chat_postMessage.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_default_approval_final_denied_no_public(self):
+        a = _make_adapter({
+            "default_channel_policy": "ephemeral_with_approval",
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_deny"))
+            t = tg.create_task(a.send("COTHER", "draft answer", metadata={"is_final": True}))
+        assert t.result().error == "user-denied"
+        client.chat_postMessage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_default_approval_intermediate_routes_ephemeral_not_public(self):
+        a = _make_adapter({
+            "default_channel_policy": "ephemeral_with_approval",
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("COTHER", "tool progress")
+
+        assert result.success is True
+        client.chat_postEphemeral.assert_awaited()
+        client.chat_postMessage.assert_not_awaited()
+        assert not a._send_approval_events
+
+    @pytest.mark.asyncio
+    async def test_public_channels_overrides_safe_default(self):
+        a = _make_adapter({
+            "default_channel_policy": "ephemeral_with_approval",
+            "public_channels": ["COTHER"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("COTHER", "public override", metadata={"is_final": True})
+
+        assert result.success is True
+        client.chat_postMessage.assert_awaited()
+        client.chat_postEphemeral.assert_not_awaited()
+
+
+class TestCronDeliveryBypassesPolicy:
+    @pytest.mark.asyncio
+    async def test_cron_posts_public_under_approval_default(self):
+        a = _make_adapter({
+            "default_channel_policy": "ephemeral_with_approval",
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("COTHER", "cron summary", metadata={"is_cron": True, "is_final": True})
+
+        assert result.success is True
+        client.chat_postMessage.assert_awaited()
+        client.chat_postEphemeral.assert_not_awaited()
+        assert not a._send_approval_events
+
+    @pytest.mark.asyncio
+    async def test_job_id_alone_counts_as_cron(self):
+        a = _make_adapter({
+            "default_channel_policy": "ephemeral_with_approval",
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("COTHER", "cron summary", metadata={"job_id": "job-1", "is_final": True})
+
+        assert result.success is True
+        client.chat_postMessage.assert_awaited()
+        client.chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cron_bypasses_approve_send_channel(self):
+        a = _make_adapter({"approve_send_in_channels": ["CPUB"], "ephemeral_recipients": [RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("CPUB", "cron final", metadata={"is_cron": True, "is_final": True})
+
+        assert result.success is True
+        client.chat_postMessage.assert_awaited()
+        client.chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cron_bypasses_ephemeral_intermediate_channel(self):
+        a = _make_adapter({
+            "ephemeral_intermediate_in_channels": ["CPUB"],
+            "ephemeral_recipients": [RECIPIENT],
+        })
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await a.send("CPUB", "cron progress", metadata={"is_cron": True})
+
+        assert result.success is True
+        client.chat_postMessage.assert_awaited()
+        client.chat_postEphemeral.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_non_cron_still_gated(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral", "ephemeral_recipients": [RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock()
+
+        result = await a.send("COTHER", "normal message")
+
+        assert result.success is True
+        client.chat_postEphemeral.assert_awaited()
+        client.chat_postMessage.assert_not_awaited()
+
+
+# ===========================================================================
+# Plugin registration + action-handler dispatch
+# ===========================================================================
+
+class _RecordingCtx:
+    def __init__(self):
+        self.platforms = []
+        self.actions = []
+
+    def register_platform(self, **kwargs):
+        self.platforms.append(kwargs)
+
+    def register_slack_action_handler(self, action_id, callback):
+        self.actions.append((action_id, callback))
+
+
+class TestRegister:
+    def test_registers_slack_with_subclass_and_upstream_kwargs(self):
+        upstream, ours = _RecordingCtx(), _RecordingCtx()
+        _slack_mod.register(upstream)
+        _plugin_pkg.register(ours)
+
+        assert len(ours.platforms) == 1
+        got, want = dict(ours.platforms[0]), dict(upstream.platforms[0])
+        assert got.pop("adapter_factory") is _plugin_mod.PublicChannelSlackAdapter
+        assert want.pop("adapter_factory") is SlackAdapter
+        assert got["name"] == "slack"
+        assert got == want  # send targets, YAML bridge, standalone sender, card: identical
+
+    def test_registers_both_approval_action_handlers(self):
+        ctx = _RecordingCtx()
+        _plugin_pkg.register(ctx)
+        assert sorted(a for a, _ in ctx.actions) == ["hermes_send_approve", "hermes_send_deny"]
+        assert all(callable(cb) for _, cb in ctx.actions)
+
+
+class TestActionDispatch:
+    @pytest.mark.asyncio
+    async def test_click_routes_to_the_adapter_that_raised_the_prompt(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        a._team_clients["T1"].chat_postEphemeral = AsyncMock(return_value={"ok": True})
+
+        async def click():
+            for _ in range(200):
+                if a._send_approval_events:
+                    break
+                await asyncio.sleep(0.01)
+            (key,) = list(a._send_approval_events)
+            await _plugin_mod.handle_send_approval_action(
+                AsyncMock(), {"user": {"id": RECIPIENT}},
+                {"action_id": "hermes_send_approve", "value": key})
+
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(click())
+            t = tg.create_task(a._send_await_send_approval("CPUB", "msg", timeout=2.0))
+        assert t.result() is True
+        assert _plugin_mod._PENDING_APPROVALS == {}
+
+    @pytest.mark.asyncio
+    async def test_unknown_key_is_acked(self):
+        ack = AsyncMock()
+        await _plugin_mod.handle_send_approval_action(
+            ack, {"user": {"id": RECIPIENT}}, {"action_id": "hermes_send_deny", "value": "nope"})
+        ack.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_prompt_is_replaced_via_response_url(self):
+        a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
+        a._send_approval_events["k1"] = asyncio.Event()
+        _plugin_mod._PENDING_APPROVALS["k1"] = a
+        webhook = MagicMock()
+        webhook.send = AsyncMock()
+        try:
+            with patch.object(_plugin_mod, "_webhook_client", return_value=webhook) as factory:
+                await _plugin_mod.handle_send_approval_action(
+                    AsyncMock(),
+                    {"user": {"id": RECIPIENT, "name": "approver"},
+                     "response_url": "https://example.invalid/r", "message": {"blocks": []}},
+                    {"action_id": "hermes_send_approve", "value": "k1"})
+        finally:
+            _plugin_mod._PENDING_APPROVALS.pop("k1", None)
+        factory.assert_called_once_with("https://example.invalid/r")
+        assert webhook.send.await_args.kwargs["replace_original"] is True
+        assert a._send_approval_results["k1"] is True
