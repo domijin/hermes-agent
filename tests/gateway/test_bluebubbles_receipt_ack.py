@@ -6,6 +6,7 @@ ack; ``BLUEBUBBLES_RECEIPT_ACK`` sets the marker and ``""`` disables it.
 """
 import asyncio
 import json
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -40,7 +41,9 @@ def _make_adapter(monkeypatch, ack=None):
     adapter.sent = []
 
     async def post(url, **kwargs):
-        adapter.sent.append((kwargs["json"]["chatGuid"], kwargs["json"]["message"]))
+        # The [r:NNN] round tag is covered by test_bluebubbles_round_ref; compare the text without it.
+        message = re.sub(r"\n\[r:\d{3}\]$", "", kwargs["json"]["message"])
+        adapter.sent.append((kwargs["json"]["chatGuid"], message))
         resp = MagicMock()
         resp.json = MagicMock(return_value={"data": {"guid": "msg-guid-out"}})
         return resp

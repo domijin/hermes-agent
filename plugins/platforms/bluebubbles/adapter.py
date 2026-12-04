@@ -75,6 +75,19 @@ _LOCAL_HOSTS = {"0.0.0.0", "127.0.0.1", "localhost", "::"}
 _TEXT_SEND_TIMEOUT = 180.0
 
 
+# Round reference: interactive replies end with ``[r:NNN]`` so a message can be referred back to.
+# The counter restarts at r:001 with the process and wraps 999 → 001.
+_ROUND_COUNTER = 0
+# Metadata keys marking a send that is not an interactive reply (cron ``job_id``, explicit opt-outs).
+_UNTAGGED_METADATA_KEYS = ("job_id", "no_session_id", "single_message", "is_cron")
+
+
+def _round_ref() -> str:
+    global _ROUND_COUNTER
+    _ROUND_COUNTER = (_ROUND_COUNTER % 999) + 1
+    return f"{_ROUND_COUNTER:03d}"
+
+
 def _redact(text: str) -> str:
     """Redact phone numbers and emails from log output."""
     return _EMAIL_RE.sub("[REDACTED]", _PHONE_RE.sub("[REDACTED]", text))
@@ -474,6 +487,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()] or [text]
         chunks = [c for para in paragraphs for c in (
             [para] if len(para) <= self.MAX_MESSAGE_LENGTH else self.truncate_message(para, self.MAX_MESSAGE_LENGTH))]
+        if chunks and not any((metadata or {}).get(key) for key in _UNTAGGED_METADATA_KEYS):
+            chunks[-1] = f"{chunks[-1]}\n[r:{_round_ref()}]"
         if self.receipt_ack and chunks and chat_id in self._pending_receipt_ack:
             self._pending_receipt_ack.discard(chat_id)
             chunks[0] = f"{self.receipt_ack} {chunks[0]}"
@@ -795,7 +810,7 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
         if not await adapter.connect_send_only():
             return send_error("BlueBubbles: failed to connect to server")
         try:
-            result = await adapter.send(chat_id, message)
+            result = await adapter.send(chat_id, message, metadata={"no_session_id": True})  # cron: untagged
         finally:
             await adapter.disconnect()
         if not result.success:
