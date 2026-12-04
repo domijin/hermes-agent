@@ -62,6 +62,8 @@ from cron.job_args import (
     _validate_context_from_refs,
     _validate_cron_base_url,
     _validate_cron_script_path)
+from cron.bb_routing import origin_update_error as _origin_update_error
+from cron.bb_routing import validate_deliver_param as _validate_deliver_param
 from cron.inbox import default_deliver as _inbox_default_deliver
 from cron.inbox import script_job_error as _inbox_script_job_error
 from agent.subagents.config import _get_max_async_children
@@ -705,6 +707,8 @@ def _action_create(a: dict[str, Any]) -> str:
         # A model-supplied base_url must not route a named provider's stored credential
         # to an attacker endpoint.
         or _validate_cron_base_url(a["provider"], a["base_url"])
+        # Redacted / bare-phone / display-only targets: refuse the write (cron/bb_routing.py).
+        or _validate_deliver_param(deliver)
         # bot-chat targets are machine-local: fail the CREATE, not the run.
         or _validate_bot_chat_deliver(deliver)
         # failure_deliver shares deliver's grammar and validators.
@@ -755,10 +759,11 @@ def _action_create(a: dict[str, Any]) -> str:
         _local_delivery_notice(job, deliver))))
     # The builtin ticker lives in the gateway process: with no gateway running the job is stored
     # but never fires — tell the model (the CLI already warns).
+    _formatted = _format_job(job)  # model-facing projection: never the stored chat id
     _result = {
         "success": True, "job_id": job["id"], "name": job["name"], "skill": job.get("skill"),
         "skills": job.get("skills", []), "schedule": job["schedule_display"], "repeat": _repeat_display(job),
-        "deliver": job.get("deliver", "local"), "next_run_at": job["next_run_at"], "job": _format_job(job),
+        "deliver": _formatted["deliver"], "next_run_at": job["next_run_at"], "job": _formatted,
         "message": _create_message, **_gateway_liveness_notice(),
     }
     return _dumps(_with_guidance(_result, job, deliver))
@@ -884,10 +889,16 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
         # type-default empties must not wipe untouched fields.
         updates["name"] = a["name"]
     if deliver is not None:
-        bot_chat_error = _validate_bot_chat_deliver(_normalize_deliver_param(deliver))
-        if bot_chat_error:
-            return bot_chat_error
-        updates["deliver"] = _resolve_cron_context_deliver(_normalize_deliver_param(deliver))
+        _norm_deliver = _normalize_deliver_param(deliver)
+        deliver_error = _validate_deliver_param(_norm_deliver) or _validate_bot_chat_deliver(_norm_deliver)
+        if deliver_error:
+            return deliver_error
+        _norm_deliver = _resolve_cron_context_deliver(_norm_deliver)
+        # 'origin' with no usable saved origin would fall back to a home channel nobody named.
+        deliver_error = _origin_update_error(_norm_deliver, job)
+        if deliver_error:
+            return deliver_error
+        updates["deliver"] = _norm_deliver
     if a["failure_deliver"] is not None:
         # '' clears the override (failures fall back to deliver); non-empty values share
         # deliver's validation AND its cron-context origin resolution (a job created from

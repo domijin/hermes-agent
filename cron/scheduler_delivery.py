@@ -650,6 +650,35 @@ def _home_target(platform_name: str, chat_id: str, resolved_from: Optional[str] 
 def _resolve_single_delivery_target(
     job: dict, deliver_value: str, *, from_broadcast: bool = False, skipped: Optional[list] = None
 ) -> Optional[dict]:
+    """Resolve one target, failing CLOSED on redacted, display-only or malformed BlueBubbles
+    targets (cron/bb_routing.py): such a target is never repaired to a home channel or the origin
+    chat, and the refusal is recorded in ``skipped`` (opaque, no chat id) so the run reports it.
+    ``platform:__HOME__`` names that platform's configured home channel."""
+    from cron import bb_routing
+    target = None
+    refusal = bb_routing.refusal_for_token(deliver_value)
+    home_platform = None if refusal else bb_routing.home_token_platform(deliver_value)
+    if home_platform is not None:
+        chat_id = _get_home_target_chat_id(home_platform) if _is_known_delivery_platform(home_platform) else ""
+        if chat_id:
+            target = _home_target(home_platform, chat_id, None if from_broadcast else "home")
+        else:
+            refusal = f"delivery target for platform '{home_platform.lower()}' refused: no home channel configured"
+    elif refusal is None:
+        target = _resolve_platform_delivery_target(
+            job, deliver_value, from_broadcast=from_broadcast, skipped=skipped)
+    refusal = refusal or bb_routing.refusal_for_target(target)
+    if refusal is None:
+        return target
+    logger.warning("Job '%s': %s", job.get("name", job.get("id", "?")), refusal)
+    if skipped is not None and refusal not in skipped:
+        skipped.append(refusal)
+    return None
+
+
+def _resolve_platform_delivery_target(
+    job: dict, deliver_value: str, *, from_broadcast: bool = False, skipped: Optional[list] = None
+) -> Optional[dict]:
     """Resolve one concrete auto-delivery target for a cron job.
 
     ``from_broadcast`` marks a bare-platform token that was produced by expanding a broadcast
@@ -1971,8 +2000,15 @@ def _deliver_result(
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
         target_errors: list = []
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
-            t, cleaned_delivery_content, media_files, target_errors=target_errors,
-            delivery_errors=delivery_errors, unverified_targets=unverified_targets)
+            t, cleaned_delivery_content, media_files,
+            target_errors=target_errors, delivery_errors=delivery_errors,
+            unverified_targets=unverified_targets,
+        )
+        if not delivered and t.live_adapter_ready and str(t.platform_name).lower() == "bluebubbles":
+            # BlueBubbles can return an error (e.g. HTTP 500) after it already delivered: a
+            # standalone retry would double-send, so a failed live send is a delivery error.
+            delivery_errors.extend(target_errors or [f"live adapter delivery to {t.where} failed"])
+            continue
         reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
 
     # Filter-time drops apply to every target; report them once. A run whose every target was

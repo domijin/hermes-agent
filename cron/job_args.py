@@ -180,7 +180,7 @@ def _mode_guidance_notes(job: dict[str, Any], user_deliver: Optional[str]) -> li
             parts = target.strip().split(":")
             if (
                 len(parts) == 2
-                and parts[0] not in ("bot-chat", "room", "sms")
+                and parts[0] not in ("bot-chat", "room", "sms", "bluebubbles")
                 and parts[1]
                 and not parts[1].startswith("#")):
                 notes.append(
@@ -512,6 +512,7 @@ _FORMAT_JOB_OPTIONAL_KEYS = (
 
 def _format_job(job: dict[str, Any]) -> dict[str, Any]:
     from agent.redact import redact_sensitive_text
+    from cron.bb_routing import project_job_routing_for_model, sanitize_routing_error_for_model
 
     prompt = str(job.get("prompt") or "")
     skills = _canonical_skills(job.get("skill"), job.get("skills"))
@@ -534,7 +535,7 @@ def _format_job(job: dict[str, Any]) -> dict[str, Any]:
         "next_run_at": job.get("next_run_at"),
         "last_run_at": job.get("last_run_at"),
         "last_status": job.get("last_status"),
-        "last_delivery_error": job.get("last_delivery_error"),
+        "last_delivery_error": sanitize_routing_error_for_model(job.get("last_delivery_error")),
         "last_delivery_unverified": job.get("last_delivery_unverified"),
         "last_fire_error": job.get("last_fire_error"),
         "last_error": redact_sensitive_text(
@@ -546,6 +547,9 @@ def _format_job(job: dict[str, Any]) -> dict[str, Any]:
         "paused_at": job.get("paused_at"),
         "paused_reason": job.get("paused_reason"),
     }
+    # Model-facing routing: BlueBubbles / phone-bearing destinations are projected to opaque
+    # policies + keyed labels so a redacted echo can never be written back as a target.
+    result.update(project_job_routing_for_model(job))
     for key in _FORMAT_JOB_OPTIONAL_KEYS:
         if job.get(key):
             result[key] = True if key == "no_agent" else job[key]
