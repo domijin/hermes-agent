@@ -29,6 +29,7 @@ const ROUTES = [
   ['POST', '/send-location', { chatId: CHAT, latitude: 1, longitude: 2 }],
   ['POST', '/typing', { chatId: CHAT }],
   ['POST', '/read', { chatId: CHAT, messageId: 'M1' }],
+  ['POST', '/react', { chatId: CHAT, reaction: '👍', messageId: 'M1' }],
 ];
 
 test('bridge.js serves /auth-proof openly and puts every other route behind the session bearer', async () => {
