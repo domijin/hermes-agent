@@ -505,7 +505,8 @@ class GatewayStartupMixin:
             content = row["content"]
             if row.get("needs_marker"):
                 content = row.get("marker", RECOVERED_MARKER) + content
-            metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
+            # A recovered row is a turn's final reply: mark it like the original send.
+            metadata = {"thread_id": row["thread_id"], "is_final": True} if row.get("thread_id") else {"is_final": True}
             try:
                 result = await adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
             except Exception as send_err:
@@ -1962,7 +1963,8 @@ class GatewayStartupMixin:
             return
         # Reply into the new thread (else the home channel) via the resolved transport, so a relay-fronted
         # logical platform is stamped on the outbound frame.
-        send_metadata = {"thread_id": dest.effective_thread_id} if dest.effective_thread_id else None
+        send_metadata = {"thread_id": dest.effective_thread_id} if dest.effective_thread_id else {}
+        send_metadata["is_final"] = True  # the handoff turn's reply
         try:
             result = await dest.transport.send(
                 dest.platform, str(dest.home.chat_id), response_text, send_metadata,

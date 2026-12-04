@@ -150,6 +150,14 @@ def _mark_notify_metadata(metadata: dict | None) -> dict:
     return notify_metadata
 
 
+def _mark_turn_final_metadata(metadata: dict | None) -> dict:
+    """Clone metadata and mark the send as delivering a turn's last user-visible reply
+    (``is_final``): adapters that gate final vs intermediate sends read it."""
+    final_metadata = dict(metadata) if metadata else {}
+    final_metadata["is_final"] = True
+    return final_metadata
+
+
 def _reply_anchor_for_event(event) -> str | None:
     """Return reply_to id for platforms that need reply semantics."""
     override = getattr(event, "reply_anchor_override", None)
@@ -4361,8 +4369,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 text_content, media_files = extracted.text_content, extracted.media_files
                 # Final content gets notify=True and is_final=True (adapters that gate intermediate vs
                 # turn-final sends read it); typing metadata stays unmarked (thread-strict).
-                _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
-                _final_thread_metadata["is_final"] = True
+                _final_thread_metadata = _mark_turn_final_metadata(_mark_notify_metadata(_thread_metadata))
                 _tts_paths, _tts_requested_path = [], None
                 if self._wants_auto_tts(
                         event, session_key, interrupt_event, text_content, media_files):
