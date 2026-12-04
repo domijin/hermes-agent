@@ -8,12 +8,13 @@
  * Endpoints (matches gateway/platforms/whatsapp.py expectations):
  *   GET  /messages       - Long-poll for new incoming messages
  *   POST /send           - Send a message { chatId, message, replyTo?, mentions? }
+ *   POST /react          - Send an emoji reaction { chatId, reaction, messageId?, participant? }
  *   POST /edit           - Edit a sent message { chatId, messageId, message }
  *   POST /send-media     - Send media natively { chatId, filePath, mediaType?, caption?, fileName?, mentions? }
  *   POST /send-location  - Send location pin { chatId, latitude, longitude, name?, address? }
  *   POST /typing         - Send typing indicator { chatId }
  *   GET  /chat/:id       - Get chat info
- *   GET  /health         - Health check
+ *   GET  /health         - Health check + capabilities
  *
  * Usage:
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
@@ -38,6 +39,13 @@ import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
 import { installStatusAck } from './status_ack.js';
 import { createDecryptHealth, REPAIR_HINT } from './session_health.js';
+import {
+  observeShouldQueue,
+  sendAuthorized,
+  loadOrCreateSendToken,
+  validateReactBody,
+  resolveReactTarget,
+} from './observe.js';
 import {
   addMentions,
   buildPollPayload,
@@ -158,7 +166,15 @@ try {
 // any local process can POST /send on this port, so every API route demands this bearer and
 // /auth-proof lets the adapter verify a listener knows the secret before handing it over.
 const BRIDGE_TOKEN = process.env.HERMES_WHATSAPP_BRIDGE_TOKEN || '';
-const WHATSAPP_MODE = getArg('mode', process.env.WHATSAPP_MODE || 'self-chat'); // "bot" or "self-chat"
+const WHATSAPP_MODE = getArg('mode', process.env.WHATSAPP_MODE || 'self-chat'); // "bot", "self-chat", or "observe"
+// Observe mode: /send and /react also require the cockpit token (x-cockpit-token), on top of the
+// session bearer every route requires. The external cockpit reads the same 0600 file; nothing else
+// may transmit. See observe.js.
+const SEND_TOKEN_PATH = getArg(
+  'send-token-file',
+  process.env.WHATSAPP_SEND_TOKEN_FILE || path.join(SESSION_DIR, '..', 'cockpit_send_token'),
+);
+const SEND_TOKEN = WHATSAPP_MODE === 'observe' ? loadOrCreateSendToken(SEND_TOKEN_PATH) : null;
 const WHATSAPP_DM_POLICY = String(process.env.WHATSAPP_DM_POLICY || 'open').trim().toLowerCase();
 const WHATSAPP_GROUP_POLICY = String(process.env.WHATSAPP_GROUP_POLICY || 'pairing').trim().toLowerCase();
 const ALLOWED_USERS = parseAllowedUsers(process.env.WHATSAPP_ALLOWED_USERS || '');
@@ -306,6 +322,9 @@ const MAX_QUEUE_SIZE = 100;
 const recentlySentIds = createOutboundIdTracker(512);
 const recentlyProcessedPollUpdates = createOutboundIdTracker(512);
 const messageStore = createBoundedMessageStore(512);
+// Most recent inbound message key per chatId: the fallback target for POST /react.
+const lastInboundKeyByChat = new Map();
+const MAX_REACT_TARGET_CHATS = 500;
 // Bounded cache of already-downloaded inbound media, so a later reply to an
 // uncaptioned photo/video/document/voice note can still surface the original
 // file — see createQuotedMediaCache's doc comment in bridge_helpers.js.
@@ -695,9 +714,23 @@ async function startSocket() {
         messageKeys: Object.keys(msg.message || {}),
       });
 
+      // Observe mode: dumb fan-in for an external approval cockpit. Queue all inbound from
+      // others (DMs + groups); never queue our own messages. The cockpit (not the bridge) decides
+      // what needs a decision and is the only thing that calls /send, so nothing here
+      // auto-replies. The self-chat/bot filters below are skipped entirely in this mode.
+      if (WHATSAPP_MODE === 'observe' && !observeShouldQueue({ fromMe: msg.key.fromMe, chatId })) {
+        emitDebugEvent({
+          stage: 'ignored',
+          reason: 'observe_skip',
+          chatId: redactWhatsAppId(chatId),
+          fromMe: !!msg.key.fromMe,
+        });
+        continue;
+      }
+
       // Handle fromMe messages based on mode
       let fromOwner = false;
-      if (msg.key.fromMe) {
+      if (WHATSAPP_MODE !== 'observe' && msg.key.fromMe) {
         if (isGroup || chatId.includes('status')) {
           emitDebugEvent({
             stage: 'ignored',
@@ -774,7 +807,7 @@ async function startSocket() {
       // themselves — stranger DMs / group pings must never reach the
       // Python gateway, otherwise a pairing-code reply fires in response
       // to arbitrary incoming messages (#8389).
-      if (!msg.key.fromMe) {
+      if (WHATSAPP_MODE !== 'observe' && !msg.key.fromMe) {
         if (WHATSAPP_MODE === 'self-chat') {
           try {
             writeJsonLine({
@@ -923,6 +956,14 @@ async function startSocket() {
         mediaType: event.mediaType,
         mediaUrls: event.mediaUrls,
       });
+      if (!msg.key.fromMe && chatId && msg.key?.id) {
+        const reactKey = { remoteJid: chatId, id: msg.key.id, fromMe: false };
+        if (msg.key.participant) reactKey.participant = msg.key.participant;
+        lastInboundKeyByChat.set(chatId, reactKey);
+        if (lastInboundKeyByChat.size > MAX_REACT_TARGET_CHATS) {
+          lastInboundKeyByChat.delete(lastInboundKeyByChat.keys().next().value);
+        }
+      }
       messageQueue.push(event);
       emitDebugEvent({
         stage: 'queued',
@@ -1000,8 +1041,23 @@ app.get('/messages', (req, res) => {
   res.json(msgs);
 });
 
+// Observe mode only: /send and /react also need the cockpit token. Fail closed.
+function observeSendLocked(req, res, event) {
+  if (sendAuthorized({
+    mode: WHATSAPP_MODE,
+    expectedToken: SEND_TOKEN,
+    presentedToken: req.get('x-cockpit-token'),
+  })) {
+    return false;
+  }
+  try { writeJsonLine({ event, reason: 'observe_mode_send_locked' }); } catch {}
+  res.status(403).json({ error: 'observe_mode_send_locked' });
+  return true;
+}
+
 // Send a message
 app.post('/send', async (req, res) => {
+  if (observeSendLocked(req, res, 'send_rejected')) return;
   if (!sock || connectionState !== 'connected') {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
@@ -1034,6 +1090,41 @@ app.post('/send', async (req, res) => {
       success: true,
       messageId: messageIds[messageIds.length - 1],
       messageIds,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Send an emoji reaction to a message (cockpit-token guarded in observe mode)
+app.post('/react', async (req, res) => {
+  if (observeSendLocked(req, res, 'react_rejected')) return;
+  if (!sock || connectionState !== 'connected') {
+    return res.status(503).json({ error: 'Not connected to WhatsApp' });
+  }
+
+  const check = validateReactBody(req.body);
+  if (!check.ok) {
+    return res.status(400).json({ error: check.error });
+  }
+
+  const { chatId, reaction, messageId, participant } = req.body;
+  const key = resolveReactTarget({
+    chatId,
+    messageId,
+    participant,
+    lastInboundKey: lastInboundKeyByChat.get(chatId) || null,
+  });
+  if (!key) {
+    return res.status(404).json({ error: 'No target message found for chatId' });
+  }
+
+  try {
+    const sent = await sendWithTimeout(chatId, { react: { text: reaction, key } });
+    trackSentMessageId(sent);
+    res.json({
+      success: true,
+      messageId: sent?.key?.id || key.id,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1304,7 +1395,7 @@ app.get('/health', (req, res) => {
     versionRefusals,
     // path.resolve, not realpath: the adapter compares against os.path.abspath, which keeps symlinks.
     session: path.resolve(SESSION_DIR),
-    capabilities: { outboundMentions: true },
+    capabilities: { outboundMentions: true, react: true },
   });
 });
 
@@ -1334,7 +1425,9 @@ if (PAIR_ONLY) {
   const server = app.listen(PORT, '127.0.0.1', () => {
     console.log(`🌉 WhatsApp bridge listening on port ${PORT} (mode: ${WHATSAPP_MODE})`);
     console.log(`📁 Session stored in: ${SESSION_DIR}`);
-    if (ALLOWED_USERS.size > 0) {
+    if (WHATSAPP_MODE === 'observe') {
+      console.log(`👁  Observe mode — all inbound from others (DMs + groups) is queued for the cockpit; the bridge never auto-replies.`);
+    } else if (ALLOWED_USERS.size > 0) {
       console.log(`🔒 Allowed users: ${Array.from(ALLOWED_USERS).join(', ')}`);
     } else if (WHATSAPP_MODE === 'self-chat') {
       console.log(`🔒 Self-chat mode — only your own messages to yourself are processed.`);
