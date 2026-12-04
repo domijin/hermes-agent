@@ -176,6 +176,10 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         self._send_only: bool = False
         # Inbound message GUIDs already dispatched; carried across reconnects by carry_inbound_dedup.
         self._dedup = MessageDeduplicator(max_size=_DEDUP_MAX_GUIDS, ttl_seconds=float("inf"))
+        # Receipt ack: the first reply to an inbound message starts with this marker (a prefix on the
+        # first chunk, never a separate bubble). BLUEBUBBLES_RECEIPT_ACK="" turns it off.
+        self.receipt_ack = str(_get_scoped_secret("BLUEBUBBLES_RECEIPT_ACK", "👌") or "").strip()
+        self._pending_receipt_ack: set[str] = set()  # chats owed an ack on their next send()
 
     # --- API helpers ---
 
@@ -470,6 +474,9 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()] or [text]
         chunks = [c for para in paragraphs for c in (
             [para] if len(para) <= self.MAX_MESSAGE_LENGTH else self.truncate_message(para, self.MAX_MESSAGE_LENGTH))]
+        if self.receipt_ack and chunks and chat_id in self._pending_receipt_ack:
+            self._pending_receipt_ack.discard(chat_id)
+            chunks[0] = f"{self.receipt_ack} {chunks[0]}"
         last = SendResult(success=True)
         for chunk in chunks:
             guid = await self._resolve_chat_guid(chat_id)
@@ -745,6 +752,9 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             message_id=msg_guid,
             reply_to_message_id=self._value(record.get("threadOriginatorGuid"), record.get("associatedMessageGuid")),
             media_urls=media_urls, media_types=media_types)
+        # Owe this chat a receipt ack on its next reply; edits (updated-message) never re-ack.
+        if self.receipt_ack and session_chat_id and event_type != "updated-message":
+            self._pending_receipt_ack.add(session_chat_id)
         task = asyncio.create_task(self.handle_message(event))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
