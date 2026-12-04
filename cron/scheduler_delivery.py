@@ -1356,6 +1356,7 @@ def _live_route_metadata(t: _TargetDelivery) -> tuple[Optional[str], dict, dict]
         if thread_id:
             media_metadata["thread_id"] = thread_id
 
+    route_metadata["is_cron"] = True  # explicit operator-less marker for adapters, beside job_id
     _origin.stamp_origin_discriminators(t, route_metadata, media_metadata)  # relay caches are cold after a restart
     # Name the run's session: a channel keeping a transcript per delivery (mobile push) links it, not a copy.
     route_metadata.update({"session_id": t.run_session_id} if t.run_session_id else {})
