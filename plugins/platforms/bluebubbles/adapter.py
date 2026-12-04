@@ -26,7 +26,7 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.media_cache import ext_for_mime
-from gateway.platforms.helpers import compile_mention_patterns, spoken_mention_clips, strip_markdown
+from gateway.platforms.helpers import MessageDeduplicator, compile_mention_patterns, spoken_mention_clips, strip_markdown
 from gateway.platforms.helpers import voice_mention_gate_enabled
 from utils import TRUTHY_STRINGS
 
@@ -67,6 +67,9 @@ _PAGINATION_SUFFIX_RE = re.compile(r"\s*\(\d+/\d+\)$")
 _ADDRESS_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 
 _GUID_CACHE_SIZE = 500  # LRU cap for resolved chat-GUID lookups
+# Inbound message GUIDs remembered for dedupe. No TTL: ``updated-message`` for a GUID can arrive
+# long after its ``new-message`` (delivery/read/edit updates), so only the size bound evicts.
+_DEDUP_MAX_GUIDS = 1024
 _LOCAL_HOSTS = {"0.0.0.0", "127.0.0.1", "localhost", "::"}
 # Private API / AppleScript text sends can take 60-124 s; the client default (30 s) suits everything else.
 _TEXT_SEND_TIMEOUT = 180.0
@@ -160,6 +163,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         # leave the running gateway's registration (and runtime status) alone.
         self._webhook_registered: bool = False
         self._send_only: bool = False
+        # Inbound message GUIDs already dispatched; carried across reconnects by carry_inbound_dedup.
+        self._dedup = MessageDeduplicator(max_size=_DEDUP_MAX_GUIDS, ttl_seconds=float("inf"))
 
     # --- API helpers ---
 
@@ -677,6 +682,12 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         assoc_type = record.get("associatedMessageType")
         if isinstance(assoc_type, int) and assoc_type in _TAPBACK_CODES:  # tapback reactions delivered as messages
             return _ok()
+        # BlueBubbles posts ``new-message`` and then ``updated-message`` for the same message GUID,
+        # and retries webhook deliveries: dispatch each GUID once. No GUID → nothing to dedupe on.
+        msg_guid = self._value(record.get("guid"), record.get("messageGuid"), record.get("id"))
+        if msg_guid and self._dedup.is_duplicate(msg_guid):
+            logger.debug("[bluebubbles] duplicate message %s (event=%s) — skipping", msg_guid, event_type or "?")
+            return _ok()
         text = self._value(record.get("text"), record.get("message"), record.get("body")) or ""
         chat_guid, chat_identifier, sender = self._resolve_chat_and_sender(payload, record)
         session_chat_id = chat_guid or chat_identifier
@@ -719,7 +730,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                                    chat_id_alt=chat_identifier)
         event = MessageEvent(
             text=text, message_type=msg_type, source=source, raw_message=payload,
-            message_id=self._value(record.get("guid"), record.get("messageGuid"), record.get("id")),
+            message_id=msg_guid,
             reply_to_message_id=self._value(record.get("threadOriginatorGuid"), record.get("associatedMessageGuid")),
             media_urls=media_urls, media_types=media_types)
         task = asyncio.create_task(self.handle_message(event))
