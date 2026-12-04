@@ -68,6 +68,8 @@ _ADDRESS_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 
 _GUID_CACHE_SIZE = 500  # LRU cap for resolved chat-GUID lookups
 _LOCAL_HOSTS = {"0.0.0.0", "127.0.0.1", "localhost", "::"}
+# Private API / AppleScript text sends can take 60-124 s; the client default (30 s) suits everything else.
+_TEXT_SEND_TIMEOUT = 180.0
 
 
 def _redact(text: str) -> str:
@@ -193,13 +195,20 @@ class BlueBubblesAdapter(BasePlatformAdapter):
     async def _api_get(self, path: str) -> dict[str, Any]:
         return await self._api_json("get", path)
 
-    async def _api_post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._api_json("post", path, json=payload)
+    async def _api_post(self, path: str, payload: dict[str, Any],
+                        timeout: Optional[float] = None) -> dict[str, Any]:
+        """POST JSON; *timeout* overrides the client default for this request only."""
+        kwargs: dict[str, Any] = {"json": payload}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        return await self._api_json("post", path, **kwargs)
 
-    async def _post_message(self, path: str, payload: dict[str, Any]) -> SendResult:
+    async def _post_message(self, path: str, payload: dict[str, Any],
+                            timeout: Optional[float] = None) -> SendResult:
         """POST a message payload and wrap the outcome as a SendResult."""
         try:
-            res = await self._api_post(path, payload)
+            res = await (self._api_post(path, payload) if timeout is None
+                         else self._api_post(path, payload, timeout=timeout))
             data = res.get("data") or {}
             msg_id = str(data.get("guid") or data.get("messageGuid") or "ok")
             return SendResult(success=True, message_id=msg_id, raw_response=res)
@@ -293,18 +302,35 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if not self._send_only:
             self._mark_disconnected()
 
+    def _webhook_url_for(self, host: str) -> str:
+        return f"http://{host}:{self.webhook_port}{self.webhook_path}"
+
     @property
     def _webhook_url(self) -> str:
-        """External webhook URL for BlueBubbles registration (local binds → localhost). In
-        shared-listener mode it is the default listener's ``/p/<profile>/`` URL."""
+        """External webhook URL for BlueBubbles registration (local binds → 127.0.0.1). In
+        shared-listener mode it is the default listener's ``/p/<profile>/`` URL.
+
+        Local binds use the explicit IPv4 loopback: BlueBubbles Server (Node) resolves
+        ``localhost`` to ``::1``, while the listener binds IPv4 only, so a ``localhost`` URL
+        is refused on delivery."""
         shared = getattr(self, "_shared_ingress_url", None)
         if shared:
             return shared
-        host = "localhost" if self.webhook_host in _LOCAL_HOSTS else self.webhook_host
-        return f"http://{host}:{self.webhook_port}{self.webhook_path}"
+        host = "127.0.0.1" if self.webhook_host in _LOCAL_HOSTS else self.webhook_host
+        return self._webhook_url_for(host)
 
-    def _webhook_register_url_with(self, password_param: str) -> str:
-        return f"{self._webhook_url}?password={password_param}" if self.password else self._webhook_url
+    def _webhook_register_url_with(self, password_param: str, base: Optional[str] = None) -> str:
+        base = base or self._webhook_url
+        return f"{base}?password={password_param}" if self.password else base
+
+    @property
+    def _legacy_webhook_register_urls(self) -> tuple[str, ...]:
+        """Registration URLs older versions used for this listener (``http://localhost:``), so a
+        stale registration is still found and cleaned up."""
+        if getattr(self, "_shared_ingress_url", None) or self.webhook_host not in _LOCAL_HOSTS:
+            return ()
+        return (self._webhook_register_url_with(quote(self.password or "", safe=""),
+                                                self._webhook_url_for("localhost")),)
 
     @property
     def _webhook_register_url(self) -> str:
@@ -317,13 +343,22 @@ class BlueBubblesAdapter(BasePlatformAdapter):
     def _webhook_register_url_for_log(self) -> str:
         return self._webhook_register_url_with("***")
 
-    async def _find_registered_webhooks(self, url: str) -> list:
-        """Return list of BB webhook entries matching *url*."""
+    async def _find_registered_webhooks(self, *urls: str) -> list:
+        """Return list of BB webhook entries matching any of *urls*."""
         with suppress(Exception):
             data = (await self._api_get("/api/v1/webhook")).get("data")
             if isinstance(data, list):
-                return [wh for wh in data if wh.get("url") == url]
+                return [wh for wh in data if wh.get("url") in urls]
         return []
+
+    async def _delete_webhooks(self, hooks: list) -> bool:
+        """Delete the given registrations; True if any was removed. Raises on HTTP errors."""
+        removed = False
+        for wh in hooks:
+            if wh_id := wh.get("id"):
+                (await self.client.delete(self._api_url(f"/api/v1/webhook/{wh_id}"))).raise_for_status()
+                removed = True
+        return removed
 
     async def _register_webhook(self) -> bool:
         """Register this webhook URL, reusing an existing registration if present (crash resilience —
@@ -331,7 +366,15 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if not self.client:
             return False
         webhook_url, log_url = self._webhook_register_url, self._webhook_register_url_for_log
-        if await self._find_registered_webhooks(webhook_url):
+        found = await self._find_registered_webhooks(webhook_url, *self._legacy_webhook_register_urls)
+        if stale := [wh for wh in found if wh.get("url") != webhook_url]:
+            try:
+                await self._delete_webhooks(stale)
+                logger.info("[bluebubbles] removed %d stale localhost webhook registration(s)", len(stale))
+            except Exception as exc:
+                logger.debug("[bluebubbles] failed to remove stale webhook (non-critical): %s",
+                             _safe_error(exc, self.server_url))
+        if len(found) > len(stale):
             logger.info("[bluebubbles] webhook already registered: %s", log_url)
             return True
         try:
@@ -353,10 +396,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             return False
         removed = False
         try:
-            for wh in await self._find_registered_webhooks(self._webhook_register_url):
-                if wh_id := wh.get("id"):
-                    (await self.client.delete(self._api_url(f"/api/v1/webhook/{wh_id}"))).raise_for_status()
-                    removed = True
+            removed = await self._delete_webhooks(await self._find_registered_webhooks(
+                self._webhook_register_url, *self._legacy_webhook_register_urls))
             if removed:
                 logger.info("[bluebubbles] webhook unregistered: %s", self._webhook_register_url_for_log)
         except Exception as exc:
@@ -422,9 +463,14 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                     return await self._create_chat_for_handle(chat_id, chunk)
                 return SendResult(success=False, error=f"BlueBubbles chat not found for target: {chat_id}")
             payload: dict[str, Any] = {"chatGuid": guid, "tempGuid": _temp_guid(), "message": chunk}
-            if reply_to and self._private_api_enabled and self._helper_connected:
-                payload.update(method="private-api", selectedMessageGuid=reply_to, partIndex=0)
-            if not (last := await self._post_message("/api/v1/message/text", payload)).success:
+            # Prefer the Private API whenever the helper is healthy: the AppleScript path fails
+            # intermittently on plain sends, not just replies.
+            if self._private_api_enabled and self._helper_connected:
+                payload["method"] = "private-api"
+                if reply_to:
+                    payload.update(selectedMessageGuid=reply_to, partIndex=0)
+            if not (last := await self._post_message("/api/v1/message/text", payload,
+                                                     timeout=_TEXT_SEND_TIMEOUT)).success:
                 return last
         return last
 
