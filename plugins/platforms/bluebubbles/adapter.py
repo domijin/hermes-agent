@@ -82,6 +82,11 @@ _ROUND_COUNTER = 0
 _UNTAGGED_METADATA_KEYS = ("job_id", "no_session_id", "single_message", "is_cron")
 
 
+def _is_single_bubble(meta: dict[str, Any]) -> bool:
+    """A cron delivery (live ``job_id``, ``single_message``, or ``is_cron`` + ``is_final``) is one bubble."""
+    return bool(meta.get("job_id") or meta.get("single_message") or (meta.get("is_cron") and meta.get("is_final")))
+
+
 def _round_ref() -> str:
     global _ROUND_COUNTER
     _ROUND_COUNTER = (_ROUND_COUNTER % 999) + 1
@@ -483,11 +488,19 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         text = self.format_message(content)
         if not text:
             return SendResult(success=False, error="BlueBubbles send requires text")
-        # Each paragraph becomes its own iMessage bubble; truncate any still too long.
-        paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()] or [text]
+        meta = metadata or {}
+        if _is_single_bubble(meta):
+            # Cron digest: one bubble. Drop bare "---" separator lines, collapse blank-line runs.
+            body = "\n".join(line for line in text.strip().splitlines() if line.strip() != "---").strip()
+            body = re.sub(r"\n{3,}", "\n\n", body)
+            paragraphs = [body]
+        else:
+            # Each paragraph becomes its own iMessage bubble; truncate any still too long.
+            paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()] or [text]
         chunks = [c for para in paragraphs for c in (
             [para] if len(para) <= self.MAX_MESSAGE_LENGTH else self.truncate_message(para, self.MAX_MESSAGE_LENGTH))]
-        if chunks and not any((metadata or {}).get(key) for key in _UNTAGGED_METADATA_KEYS):
+        chunks = [c for c in chunks if c.strip() and c.strip() != "---"]
+        if chunks and not any(meta.get(key) for key in _UNTAGGED_METADATA_KEYS):
             chunks[-1] = f"{chunks[-1]}\n[r:{_round_ref()}]"
         if self.receipt_ack and chunks and chat_id in self._pending_receipt_ack:
             self._pending_receipt_ack.discard(chat_id)
