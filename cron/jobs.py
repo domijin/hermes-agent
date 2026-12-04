@@ -425,8 +425,9 @@ def fire_claim_fence(job_id: str, *, expected_owner: str):
 
 
 # Fields that must never change after creation: ``id`` is a path component under OUTPUT_DIR, so an
-# update could leak ``../escape``/absolute/nested values into output writes/deletes.
-_IMMUTABLE_JOB_FIELDS = frozenset({"id"})
+# update could leak ``../escape``/absolute/nested values into output writes/deletes. ``origin`` is
+# the creation-chat snapshot ``deliver=origin`` routes to; rewriting it would redirect delivery.
+_IMMUTABLE_JOB_FIELDS = frozenset({"id", "origin"})
 
 
 def _job_output_dir(job_id: str) -> Path:
@@ -1834,6 +1835,9 @@ def create_job(
     repeat = normalize_repeat_value(repeat)
     if parsed_schedule["kind"] == "once" and repeat is None:
         repeat = 1
+    # An invalid BlueBubbles origin is dropped; unusable BB deliver targets raise (cron/bb_routing.py).
+    from cron.bb_routing import prepare_create
+    deliver, origin = prepare_create(deliver, origin)
     if deliver is None:
         deliver = "origin" if origin else "local"
     job_id = uuid.uuid4().hex[:12]
@@ -2096,6 +2100,9 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
     bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates or {})
     if bad_fields:
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
+    if "deliver" in (updates or {}):
+        from cron.bb_routing import prepare_update_deliver
+        updates = {**updates, "deliver": prepare_update_deliver(updates["deliver"])}
 
     def apply(jobs, i, job):
         _rederive_repeat_for_schedule_change(job, updates)
