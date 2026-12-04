@@ -1,0 +1,6 @@
+name: hermes-life-guard
+version: "0.1.0"
+kind: standalone
+description: "Cooperative PR-only guard. A pre_tool_call hook blocks the agent's git working-state commands (checkout/switch to an existing ref, reset, clean, stash, rebase, merge, cherry-pick) in the terminal tool with a message that redirects it to the PR flow, while allowing scratch clone -> add/commit/push -> gh pr create (including checkout -b / switch -c branch creation). Fast feedback only: an OS-level lock on the live source is the binding control. Disabled by default; enable per profile via plugins.enabled."
+provides_hooks:
+  - pre_tool_call
