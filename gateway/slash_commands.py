@@ -673,8 +673,13 @@ class GatewaySlashCommandsMixin(
         paged = args.isdigit() and not self._check_slash_access(event.source, "help-pages")
         page_size = 15 if event.source.platform == Platform.TELEGRAM else 20  # Telegram messages are shorter
         options = {"page_size": page_size, **self._catalog_options(event)}
-        return self._telegramized_command_reply(
-            event, _execute("help", args=args if paged else "", options=options).text)
+        text = _execute("help", args=args if paged else "", options=options).text
+        # An adapter may name other lanes sharing its chat (e.g. BlueBubbles card lanes).
+        adapter = self.adapters.get(event.source.platform) if getattr(self, "adapters", None) else None
+        footer = getattr(adapter, "help_footer", "") if adapter is not None else ""
+        if isinstance(footer, str) and footer.strip():
+            text = f"{text.rstrip()}\n\n{footer.strip()}"
+        return self._telegramized_command_reply(event, text)
 
     async def _handle_set_home_command(self, event: MessageEvent) -> str:
         """Handle /sethome command -- set the current chat as the platform's home channel."""
