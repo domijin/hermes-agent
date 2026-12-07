@@ -62,17 +62,20 @@ _MESSAGE_EVENTS = {"new-message", "message", "updated-message"}  # webhook event
 
 # Card lanes (opt-in, ``BLUEBUBBLES_CARD_LANES``): machine consumers that share the DM thread and
 # own replies to their cards. The gateway leaves those replies alone instead of answering on top.
-# Card prefixes are what the outbound relay writes (``[<sender_label>] ``); the grammars mirror
-# the consumers' own parsers, so only text they would claim is skipped.
-_CARD_PREFIXES = ("[cockpit]", "[dispatch-card] 📟")
+# The grammars mirror the consumers' own parsers, so only text they would claim is skipped.
+# Swipe-replies are skipped only on a numbered dispatch card (``[dispatch-card] 📟 d<N>``, the
+# relay's ``[<sender_label>] `` prefix): its consumer claims a swipe-reply by thread and answers
+# any text. The cockpit claims by grammar only, and the dispatch side's "no card" / canary rows
+# own nothing, so a free-text swipe-reply to those still reaches the agent.
+_SWIPE_CARD_RE = re.compile(r"^\[dispatch-card\] 📟 d\d{1,9}\b")
 _CARD_REPLY_GRAMMARS = (
     re.compile(r"^[aensx]\s+d\d{1,9}(?:\s|$)", re.IGNORECASE),  # dispatch: ``x d12``
     re.compile(r"^(?:why|[anle])(?:\s+\d{4})?(?::\s.+)?$", re.DOTALL),  # cockpit: ``a 1234``, ``e: text``
     re.compile(r"^(?:revise|retry|dismiss)(?:\s+\d{4})?(?::(?:\s+.*|\s*))?$", re.DOTALL),  # cockpit words
     re.compile(r"^(?:cockpit\s+help|help\s+cockpit)$"),
 )
-_CARD_LANES_HELP = ("Approvals: swipe-reply to a [cockpit] card (or `a 1234`). "
-                    "Dispatch: swipe-reply to a 📟 card (or `x d12`). Anything else: me.")
+_CARD_LANES_HELP = ("Dispatch: swipe-reply to a 📟 card (x, a, s, n, or e <text>), or type `x d12`. "
+                    "Approvals: `a`, `n`, `e: <text>` (or `a 1234`). Anything else: me.")
 _CARD_GUID_CACHE_SIZE = 256  # resolved swipe-reply originators (card or not)
 
 _PHONE_RE = re.compile(r"\+?\d{7,15}")
@@ -223,7 +226,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         return _CARD_LANES_HELP if self.card_lanes else ""
 
     async def _is_card_message(self, guid: str) -> bool:
-        """True when *guid* is one of our own card messages. Fails open (False) on any lookup error."""
+        """True when *guid* is one of our own numbered dispatch cards. Fails open (False) on any lookup error."""
         if guid in self._card_guid_cache:
             self._card_guid_cache.move_to_end(guid)
             return self._card_guid_cache[guid]
@@ -235,7 +238,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             logger.warning("[bluebubbles] swipe-reply originator lookup failed: %s", _safe_error(exc, self.server_url))
             return False
         data = (res or {}).get("data") or {}
-        is_card = bool(data.get("isFromMe")) and str(data.get("text") or "").lstrip().startswith(_CARD_PREFIXES)
+        is_card = bool(data.get("isFromMe")) and bool(_SWIPE_CARD_RE.match(str(data.get("text") or "").lstrip()))
         self._card_guid_cache[guid] = is_card
         while len(self._card_guid_cache) > _CARD_GUID_CACHE_SIZE:
             self._card_guid_cache.popitem(last=False)
