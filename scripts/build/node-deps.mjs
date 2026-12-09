@@ -249,7 +249,11 @@ function dependencyInputs({ source, workspaces, env, nativeToolchain, electron }
       && !/^p?npm_config_(cache|cache_dir|store_dir|state_dir|offline|prefer_offline|fetch_retries|fetch_retry_\w+)$/i.test(key))
       .map(([key, value]) => [key.toLowerCase(), value]).sort(),
   }))
-  const files = ['pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', ...projects.map(path => join(path, 'package.json'))].sort()
+  // pnpm-workspace.yaml's patchedDependencies apply these files at install time: a changed
+  // patch must change the key so the install reruns.
+  const patchDir = join(source, 'patches')
+  const patches = existsSync(patchDir) ? readdirSync(patchDir).filter(name => name.endsWith('.patch')).map(name => join('patches', name)) : []
+  const files = ['pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', ...patches, ...projects.map(path => join(path, 'package.json'))].sort()
   for (const file of files) {
     inputs.update(file).update('\0').update(existsSync(join(source, file)) ? readFileSync(join(source, file)) : '<missing>').update('\0')
   }
