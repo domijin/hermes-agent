@@ -4,10 +4,10 @@ Two machine consumers share the operator's thread with the LLM gateway: an appro
 (cards prefixed ``[cockpit]``, replies ``a 1234`` / ``e: text`` / ``why``) and a dispatch inbox
 (cards prefixed ``[dispatch-card] 📟``, replies ``x d12``). With ``BLUEBUBBLES_CARD_LANES`` on,
 the gateway leaves those replies to their consumers: a reply in a card grammar, or a
-swipe-reply (``threadOriginatorGuid``) to one of our own numbered dispatch cards
-(``[dispatch-card] 📟 d<N>``). Everything else still reaches the agent, including a swipe-reply
-to the gateway's own answer, to a cockpit card (the cockpit claims by grammar only), or to a
-dispatch "no card" / canary row.
+swipe-reply (``threadOriginatorGuid``) to any of our own dispatch rows (``[dispatch-card] 📟 …``:
+numbered cards, "no card" hints, canary rows; the dispatch side answers every swipe onto them).
+Everything else still reaches the agent, including a swipe-reply to the gateway's own answer or
+to a cockpit card (the cockpit claims by grammar only).
 """
 import asyncio
 import json
@@ -146,11 +146,19 @@ CARDS = {
                           "text": "[dispatch-card] 📟 d123456789: approve the rollout?"},
     "not-a-number": {"guid": "not-a-number", "isFromMe": True,
                      "text": "[dispatch-card] 📟 dx12 malformed"},
+    "format-hint": {"guid": "format-hint", "isFromMe": True,
+                    "text": "[dispatch-card] 📟 `x` takes no text; nothing done."},
+    "pasted-dispatch": {"guid": "pasted-dispatch", "isFromMe": False,
+                        "text": "[dispatch-card] 📟 d12 pasted by hand"},
 }
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("originator", ["card-dispatch", "card-dispatch-big"])
+@pytest.mark.parametrize("originator", [
+    "card-dispatch", "card-dispatch-big",
+    # one owner per sender: every 📟 row comes from the dispatch side, which answers any swipe onto it
+    "no-card", "canary", "not-a-number", "format-hint",
+])
 async def test_swipe_reply_to_a_card_is_left_to_its_consumer(monkeypatch, originator):
     adapter = _make_adapter(monkeypatch)
     handled = _capture(monkeypatch, adapter)
@@ -164,7 +172,7 @@ async def test_swipe_reply_to_a_card_is_left_to_its_consumer(monkeypatch, origin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("originator", [
-    "gateway-answer", "operator-msg", "other-label", "no-card", "canary", "not-a-number",
+    "gateway-answer", "operator-msg", "other-label", "pasted-dispatch",
     "card-cockpit",  # the cockpit never claims by thread: free text swiped onto its card is ours
 ])
 async def test_swipe_reply_to_anything_else_still_reaches_the_agent(monkeypatch, originator):
