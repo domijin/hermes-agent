@@ -63,11 +63,12 @@ _MESSAGE_EVENTS = {"new-message", "message", "updated-message"}  # webhook event
 # Card lanes (opt-in, ``BLUEBUBBLES_CARD_LANES``): machine consumers that share the DM thread and
 # own replies to their cards. The gateway leaves those replies alone instead of answering on top.
 # The grammars mirror the consumers' own parsers, so only text they would claim is skipped.
-# Swipe-replies are skipped only on a numbered dispatch card (``[dispatch-card] 📟 d<N>``, the
-# relay's ``[<sender_label>] `` prefix): its consumer claims a swipe-reply by thread and answers
-# any text. The cockpit claims by grammar only, and the dispatch side's "no card" / canary rows
-# own nothing, so a free-text swipe-reply to those still reaches the agent.
-_SWIPE_CARD_RE = re.compile(r"^\[dispatch-card\] 📟 d\d{1,9}\b")
+# Swipe-replies are skipped on any of our own dispatch rows (``[dispatch-card] 📟 …``, the relay's
+# ``[<sender_label>] `` prefix): numbered cards, "no card" hints and canary rows alike. One owner
+# per sender: the dispatch side sent the row, claims a swipe-reply onto it by thread and answers
+# any text (a format hint at worst). The cockpit claims by grammar only, so a free-text
+# swipe-reply to a ``[cockpit]`` card still reaches the agent.
+_SWIPE_CARD_RE = re.compile(r"^\[dispatch-card\] 📟")
 _CARD_REPLY_GRAMMARS = (
     re.compile(r"^[aensx]\s+d\d{1,9}(?:\s|$)", re.IGNORECASE),  # dispatch: ``x d12``
     re.compile(r"^(?:why|[anle])(?:\s+\d{4})?(?::\s.+)?$", re.DOTALL),  # cockpit: ``a 1234``, ``e: text``
@@ -226,7 +227,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         return _CARD_LANES_HELP if self.card_lanes else ""
 
     async def _is_card_message(self, guid: str) -> bool:
-        """True when *guid* is one of our own numbered dispatch cards. Fails open (False) on any lookup error."""
+        """True when *guid* is one of our own dispatch rows. Fails open (False) on any lookup error."""
         if guid in self._card_guid_cache:
             self._card_guid_cache.move_to_end(guid)
             return self._card_guid_cache[guid]
