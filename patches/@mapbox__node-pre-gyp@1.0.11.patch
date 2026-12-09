@@ -1,0 +1,38 @@
+diff --git a/lib/install.js b/lib/install.js
+index 617dd866374c82f9d4daded0e615ae51d9d21d61..7712173ff597eddd4beded43f8ab8517f5a130b6 100644
+--- a/lib/install.js
++++ b/lib/install.js
+@@ -75,11 +75,12 @@ function place_binary(uri, targetDir, opts, callback) {
+           log.info('install', 'unpacking %s', entry.path);
+         };
+ 
+-        dataStream.pipe(extract(targetDir, countExtractions))
++        const extractor = extract(targetDir, countExtractions);
++        dataStream.pipe(extractor)
+           .on('error', (e) => {
+             reject(e);
+           });
+-        dataStream.on('end', () => {
++        extractor.on('close', () => {
+           resolve(`extracted file count: ${extractions}`);
+         });
+         dataStream.on('error', (e) => {
+@@ -98,11 +99,13 @@ function place_binary(uri, targetDir, opts, callback) {
+ }
+ 
+ function extract(to, onentry) {
+-  return tar.extract({
+-    cwd: to,
+-    strip: 1,
+-    onentry
+-  });
++  // node-tar 8 has no writable extract stream: it reads `input`. Hand callers a stream to pipe
++  // into, and report the extraction result as 'close' / 'error' on it, as node-tar 6 did.
++  const { PassThrough } = require('stream');
++  const input = new PassThrough({ emitClose: false, autoDestroy: false });
++  tar.extract({ input, cwd: to, strip: 1, onEntry: onentry })
++    .then(() => input.emit('close'), (e) => input.emit('error', e));
++  return input;
+ }
+ 
+ function extract_from_local(from, targetDir, callback) {
