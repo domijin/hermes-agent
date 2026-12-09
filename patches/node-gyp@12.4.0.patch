@@ -1,0 +1,39 @@
+diff --git a/lib/install.js b/lib/install.js
+index 3580cdd003b210dd1a93baa759c7cddb05e8c79d..a8a05782737430bc8d646644a60377e871dd9145 100644
+--- a/lib/install.js
++++ b/lib/install.js
+@@ -223,7 +223,11 @@ async function install (gyp, argv) {
+               throw new Error(`${res.status} response downloading ${release.tarballUrl}`)
+             }
+ 
+-            await pipeline(
++            // node-tar 8 has no writable extract stream: it reads `input` (a web stream or an
++            // async iterable), so feed it the checksummed download instead of piping into it.
++            // pipeline() with a callback destroys the checksum stream when the download fails,
++            // which makes the extraction throw too.
++            const checked = require('stream').pipeline(
+               res.body,
+               // content checksum
+               new ShaSum((_, checksum) => {
+@@ -231,13 +235,15 @@ async function install (gyp, argv) {
+                 contentShasums[filename] = checksum
+                 log.verbose('content checksum', filename, checksum)
+               }),
+-              tar.extract({
+-                strip: 1,
+-                cwd: tarExtractDir,
+-                filter: isValid,
+-                onwarn
+-              })
++              () => {}
+             )
++            await tar.extract({
++              input: checked,
++              strip: 1,
++              cwd: tarExtractDir,
++              filter: isValid,
++              onwarn
++            })
+           } catch (err) {
+           // something went wrong downloading the tarball?
+             if (err.code === 'ENOTFOUND') {
