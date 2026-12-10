@@ -120,7 +120,7 @@ async def test_auto_voice_reply_is_final():
     adapter.send_voice = AsyncMock(return_value=SendResult(success=True, message_id="v-1"))
     runner = SimpleNamespace(
         _delivery_adapter_for=lambda _source: adapter,
-        _get_guild_id=lambda _event: None,
+        _voice_call_guild_for=lambda _event, _source, _adapter: None,
         _reply_anchor_for_event=lambda _event: None,
         _thread_metadata_for_source=lambda _source, _anchor: {"thread_id": "42"},
     )
