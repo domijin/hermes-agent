@@ -32,8 +32,8 @@ from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
 from gateway.run_plugin_injection import GatewayPluginInjectionMixin
 from gateway.run_turn_setup_guard import cancel_preagent_setup, pending_setup_busy_notice
 from gateway.run_inbound_unauthorized import (
-    UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg, pairing_rate_limited_reply,
-    unauthorized_owner_hint,
+    UnauthorizedOwnerNotifier, is_sibling_sender, mask_sender_id, pairing_code_reply, pairing_profile_arg,
+    pairing_rate_limited_reply, unauthorized_owner_hint,
 )
 from gateway.session import SessionSource, build_session_context, label_shared_sender
 from gateway.turn_lease import TurnLeaseTimeoutError
@@ -139,6 +139,11 @@ class GatewayInboundMixin(
         (with the ID masked: the channel is read by more people than the log file)."""
         from hermes_constants import display_hermes_home
         platform_name = source.platform.value if source.platform else "unknown"
+        if is_sibling_sender(platform_name, source.user_id):
+            # Another gateway on the same account owns this sender (every inbound reaches every gateway):
+            # an expected drop, not an unrecognized user. Reporting only; the sender stays unauthorized.
+            logger.info("dropped DM from sibling-gateway sender on %s: %s", platform_name, mask_sender_id(source.user_id))
+            return
         hint = unauthorized_owner_hint(
             platform_name, source.user_id, source.user_name or "", hermes_home=display_hermes_home(),
         )
