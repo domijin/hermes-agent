@@ -68,6 +68,37 @@ def mask_sender_id(user_id: str) -> str:
     return _MASK_CHAR * (len(raw) - _MASK_KEEP_TAIL) + raw[-_MASK_KEEP_TAIL:]
 
 
+_ALLOWLIST_SUFFIX = "_ALLOWED_USERS"
+_SIBLING_SUFFIX = "_SIBLING_USERS"
+
+
+def sibling_env_for_platform(platform_name: str) -> str | None:
+    """Env var naming senders that belong to a *sibling* gateway on the same account (e.g.
+    ``BLUEBUBBLES_SIBLING_USERS``), derived from the platform's allowlist env var name; None when the
+    platform has no ``*_ALLOWED_USERS`` allowlist."""
+    allow_env = _allowlist_env_for_platform(platform_name)
+    if not allow_env or not allow_env.endswith(_ALLOWLIST_SUFFIX):
+        return None
+    return allow_env[: -len(_ALLOWLIST_SUFFIX)] + _SIBLING_SUFFIX
+
+
+def is_sibling_sender(platform_name: str, user_id: str) -> bool:
+    """True when ``user_id`` is listed in the platform's sibling-users env var.
+
+    Read and parsed exactly like the allowlist (``platform_gate_env`` + ``_coerce_allow_set``: profile
+    scope aware, comma-separated, stripped, empty entries ignored). Reporting only: a sibling sender is
+    NOT authorized, and ``*`` is not a wildcard here."""
+    env_var = sibling_env_for_platform(platform_name)
+    uid = str(user_id or "").strip()
+    if not env_var or not uid:
+        return False
+    from gateway.authz_mixin import _coerce_allow_set
+    from gateway.pairing import _user_ids_match
+    from gateway.platforms._shared import platform_gate_env
+
+    return any(_user_ids_match(platform_name, entry, uid) for entry in _coerce_allow_set(platform_gate_env(env_var)) - {"*"})
+
+
 _NAME_SIGILS = "@<>[]()`*_~#"
 
 
