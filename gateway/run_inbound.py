@@ -135,7 +135,8 @@ class GatewayInboundMixin(
 
     async def _hm_report_ignored_dm(self, source: SessionSource) -> None:
         """Unauthorized DM under behaviour ``ignore``: nothing goes to the sender. The owner gets the
-        sender's ID and the allowlist fix in the WARNING log and, once per sender, in the home channel."""
+        sender's full ID and the allowlist fix in the WARNING log and, once per sender, in the home channel
+        (with the ID masked: the channel is read by more people than the log file)."""
         from hermes_constants import display_hermes_home
         platform_name = source.platform.value if source.platform else "unknown"
         hint = unauthorized_owner_hint(
@@ -146,7 +147,10 @@ class GatewayInboundMixin(
         if notifier is None:
             notifier = self._unauthorized_owner_notifier = UnauthorizedOwnerNotifier()
         if notifier.first_time(platform_name, source.user_id) and getattr(self, "config", None) is not None:
-            await notifier.notify(self, source, hint)
+            masked_hint = unauthorized_owner_hint(
+                platform_name, source.user_id, source.user_name or "", hermes_home=display_hermes_home(), mask_id=True,
+            )
+            await notifier.notify(self, source, masked_hint)
 
     async def _hm_admit_event(
         self, event: MessageEvent
