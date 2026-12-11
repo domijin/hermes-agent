@@ -48,13 +48,13 @@ updates:
   # JS/TS lockfiles used at build/runtime: root pnpm workspace (`pnpm-lock.yaml`),
   # WhatsApp bridge (`scripts/whatsapp-bridge/package-lock.json`), Photon
   # sidecar (`plugins/platforms/photon/sidecar/package-lock.json`), and the docs
-  # site (`website/package-lock.json`, its own npm project outside the workspace).
+  # site (`apps/docs/package-lock.json`, its own npm project outside the workspace).
   - package-ecosystem: npm
     directories:
       - /
       - /scripts/whatsapp-bridge
       - /plugins/platforms/photon/sidecar
-      - /website
+      - /apps/docs
     schedule:
       interval: monthly
     cooldown:
