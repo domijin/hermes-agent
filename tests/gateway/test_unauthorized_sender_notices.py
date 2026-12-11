@@ -156,3 +156,97 @@ def test_masked_hint_drops_names_that_encode_the_id(uid, name, leaks):
 def test_masked_hint_keeps_a_normal_display_name():
     hint = unauthorized_owner_hint("telegram", "12345678", "Eve", hermes_home="~/.hermes", mask_id=True)
     assert "unrecognized telegram user Eve (\u2022\u2022\u2022\u20225678)" in hint
+
+
+# --- sibling-gateway senders (<PLATFORM>_SIBLING_USERS) -------------------------------------------
+
+def _telegram_runner(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for var in ("TELEGRAM_ALLOWED_USERS", "TELEGRAM_SIBLING_USERS", "GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS"):
+        monkeypatch.delenv(var, raising=False)
+    runner, adapter = make_restart_runner()
+    runner.pairing_store = PairingStore()
+    runner.pairing_stores = {}
+    runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
+        platform=Platform.TELEGRAM, chat_id="home-1", name="Ops")
+    runner._hm_report_ignored_dm = GatewayRunner._hm_report_ignored_dm.__get__(runner, GatewayRunner)
+    return runner, adapter
+
+
+def _tg_source(user_id: str) -> SessionSource:
+    return SessionSource(platform=Platform.TELEGRAM, chat_id=f"dm-{user_id}", user_id=user_id, user_name="Eve", chat_type="dm")
+
+
+def test_sibling_env_name_is_derived_from_the_allowlist_env_name():
+    from gateway.run_inbound_unauthorized import sibling_env_for_platform
+    assert sibling_env_for_platform("bluebubbles") == "BLUEBUBBLES_SIBLING_USERS"
+    assert sibling_env_for_platform("telegram") == "TELEGRAM_SIBLING_USERS"
+    assert sibling_env_for_platform("no-such-platform") is None
+
+
+@pytest.mark.asyncio
+async def test_sibling_sender_is_logged_at_info_only_and_never_posted(tmp_path, monkeypatch, caplog):
+    runner, adapter = _telegram_runner(tmp_path, monkeypatch)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "owner1")
+    monkeypatch.setenv("TELEGRAM_SIBLING_USERS", "+19565452817")
+    sibling = _tg_source("+19565452817")
+
+    with caplog.at_level(logging.DEBUG, logger="gateway.run"):
+        await runner._hm_report_ignored_dm(sibling)
+        await runner._hm_report_ignored_dm(sibling)
+
+    assert adapter.sent_calls == [], "no home-channel notice and nothing to the sender"
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    infos = [r for r in caplog.records if r.levelno == logging.INFO and "sibling-gateway sender" in r.getMessage()]
+    assert len(infos) == 2, "one INFO line per drop"
+    assert "dropped DM from sibling-gateway sender on telegram" in infos[0].getMessage()
+    assert "+19565452817" not in infos[0].getMessage() and "2817" in infos[0].getMessage(), "masked ID"
+    # Reporting only: a sibling user is NOT authorized.
+    runner._is_user_authorized = GatewayRunner._is_user_authorized.__get__(runner, GatewayRunner)  # the helper stubs it
+    assert runner._is_user_authorized(sibling) is False
+
+
+@pytest.mark.asyncio
+async def test_non_sibling_sender_still_notifies_once_when_siblings_are_configured(tmp_path, monkeypatch, caplog):
+    runner, adapter = _telegram_runner(tmp_path, monkeypatch)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "owner1")
+    monkeypatch.setenv("TELEGRAM_SIBLING_USERS", "555")
+    stranger = _tg_source("777")
+
+    with caplog.at_level(logging.INFO, logger="gateway.run"):
+        await runner._hm_report_ignored_dm(stranger)
+        await runner._hm_report_ignored_dm(stranger)
+
+    assert [c for c, _m, _x in adapter.sent_calls].count("home-1") == 1
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 2
+    assert not [r for r in caplog.records if "sibling-gateway" in r.getMessage()]
+
+
+@pytest.mark.parametrize("raw", [None, "", "  ", " , ,"])
+@pytest.mark.asyncio
+async def test_unset_or_empty_sibling_env_behaves_as_before(tmp_path, monkeypatch, caplog, raw):
+    runner, adapter = _telegram_runner(tmp_path, monkeypatch)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "owner1")
+    if raw is not None:
+        monkeypatch.setenv("TELEGRAM_SIBLING_USERS", raw)
+
+    with caplog.at_level(logging.INFO, logger="gateway.run"):
+        await runner._hm_report_ignored_dm(_tg_source("777"))
+
+    assert [c for c, _m, _x in adapter.sent_calls] == ["home-1"]
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+def test_sibling_list_parses_like_the_allowlist(monkeypatch):
+    from gateway.authz_mixin import _coerce_allow_set
+    from gateway.run_inbound_unauthorized import is_sibling_sender
+    raw = " +15551110001 , ,+15551110002,, a@b.co ,"
+    monkeypatch.setenv("TELEGRAM_SIBLING_USERS", raw)
+    for member in _coerce_allow_set(raw):
+        assert is_sibling_sender("telegram", member)
+    assert is_sibling_sender("telegram", "+15551110001 ")  # incoming IDs are stripped too
+    assert not is_sibling_sender("telegram", "")
+    assert not is_sibling_sender("telegram", "+1555111000")  # exact match, never a prefix
+    assert not is_sibling_sender("telegram", "*")
+    monkeypatch.setenv("TELEGRAM_SIBLING_USERS", "*")
+    assert not is_sibling_sender("telegram", "+15551110001"), "no wildcard: '*' is not a sibling list"
