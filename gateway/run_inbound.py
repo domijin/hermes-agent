@@ -32,8 +32,8 @@ from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
 from gateway.run_plugin_injection import GatewayPluginInjectionMixin
 from gateway.run_turn_setup_guard import cancel_preagent_setup, pending_setup_busy_notice
 from gateway.run_inbound_unauthorized import (
-    UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg, pairing_rate_limited_reply,
-    unauthorized_owner_hint,
+    UnauthorizedOwnerNotifier, is_sibling_sender, mask_sender_id, pairing_code_reply, pairing_profile_arg,
+    pairing_rate_limited_reply, unauthorized_owner_hint,
 )
 from gateway.session import SessionSource, build_session_context, label_shared_sender
 from gateway.turn_lease import TurnLeaseTimeoutError
@@ -135,9 +135,15 @@ class GatewayInboundMixin(
 
     async def _hm_report_ignored_dm(self, source: SessionSource) -> None:
         """Unauthorized DM under behaviour ``ignore``: nothing goes to the sender. The owner gets the
-        sender's ID and the allowlist fix in the WARNING log and, once per sender, in the home channel."""
+        sender's full ID and the allowlist fix in the WARNING log and, once per sender, in the home channel
+        (with the ID masked: the channel is read by more people than the log file)."""
         from hermes_constants import display_hermes_home
         platform_name = source.platform.value if source.platform else "unknown"
+        if is_sibling_sender(platform_name, source.user_id):
+            # Another gateway on the same account owns this sender (every inbound reaches every gateway):
+            # an expected drop, not an unrecognized user. Reporting only; the sender stays unauthorized.
+            logger.info("dropped DM from sibling-gateway sender on %s: %s", platform_name, mask_sender_id(source.user_id))
+            return
         hint = unauthorized_owner_hint(
             platform_name, source.user_id, source.user_name or "", hermes_home=display_hermes_home(),
         )
@@ -146,7 +152,10 @@ class GatewayInboundMixin(
         if notifier is None:
             notifier = self._unauthorized_owner_notifier = UnauthorizedOwnerNotifier()
         if notifier.first_time(platform_name, source.user_id) and getattr(self, "config", None) is not None:
-            await notifier.notify(self, source, hint)
+            masked_hint = unauthorized_owner_hint(
+                platform_name, source.user_id, source.user_name or "", hermes_home=display_hermes_home(), mask_id=True,
+            )
+            await notifier.notify(self, source, masked_hint)
 
     async def _hm_admit_event(
         self, event: MessageEvent
