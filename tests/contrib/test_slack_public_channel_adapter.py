@@ -1267,6 +1267,35 @@ class TestActionDispatch:
         ack.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_click_on_an_inactive_prompt_replaces_it_with_a_notice(self):
+        """A prompt outlives its wait (another approver decided, it timed out, the turn was
+        cancelled, the gateway restarted); a click on it must not silently do nothing."""
+        webhook = MagicMock()
+        webhook.send = AsyncMock()
+        ack = AsyncMock()
+        with patch.object(_plugin_mod, "_webhook_client", return_value=webhook) as factory:
+            await _plugin_mod.handle_send_approval_action(
+                ack, {"user": {"id": RECIPIENT}, "response_url": "https://example.invalid/r"},
+                {"action_id": "hermes_send_approve", "value": "send-approval:CPUB:gone"})
+
+        ack.assert_awaited_once()
+        factory.assert_called_once_with("https://example.invalid/r")
+        kwargs = webhook.send.await_args.kwargs
+        assert kwargs["replace_original"] is True
+        assert "no longer active" in kwargs["text"].lower()
+
+    @pytest.mark.asyncio
+    async def test_inactive_prompt_notice_failure_is_swallowed(self):
+        webhook = MagicMock()
+        webhook.send = AsyncMock(side_effect=RuntimeError("response_url expired"))
+        ack = AsyncMock()
+        with patch.object(_plugin_mod, "_webhook_client", return_value=webhook):
+            await _plugin_mod.handle_send_approval_action(
+                ack, {"user": {"id": RECIPIENT}, "response_url": "https://example.invalid/r"},
+                {"action_id": "hermes_send_deny", "value": "gone"})
+        ack.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_prompt_is_replaced_via_response_url(self):
         a = _make_adapter({"ephemeral_recipients": [RECIPIENT]})
         a._send_approval_events["k1"] = asyncio.Event()

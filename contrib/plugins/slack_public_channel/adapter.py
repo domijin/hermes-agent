@@ -36,6 +36,9 @@ _NOTICE_TIMEOUT_SECONDS = 10.0  # the timeout notice runs inline in send(); neve
 # The prompt fan-out runs before the approval wait starts; slack-sdk's own limit is 30 s per
 # attempt (plus one retry on a connection error), so bound the whole fan-out tighter.
 _PROMPT_TIMEOUT_SECONDS = 10.0
+_INACTIVE_PROMPT_TEXT = (
+    ":hourglass: This approval request is no longer active (already decided, timed out or "
+    "cancelled); the click changed nothing.")
 
 # approval_key -> adapter awaiting that prompt. Plugin action handlers are module-level
 # callbacks wired into every SlackAdapter's AsyncApp (they receive no adapter), so a click is
@@ -372,10 +375,18 @@ async def handle_send_approval_action(ack, body, action) -> None:
     ``respond``, so this finds the adapter through ``_PENDING_APPROVALS`` and replaces the
     prompt through the action's ``response_url``."""
     adapter = _PENDING_APPROVALS.get((action or {}).get("value", ""))
+    response_url = (body or {}).get("response_url")
     if adapter is None:
         await ack()
+        if response_url:
+            # The prompt outlived its wait (another approver decided, it timed out, the turn was
+            # cancelled, or the gateway restarted): replace the dead buttons so a click is not silent.
+            try:
+                await _webhook_client(response_url).send(
+                    replace_original=True, text=_INACTIVE_PROMPT_TEXT)
+            except Exception as e:
+                logger.warning("[Slack] failed to update an inactive send-approval prompt: %s", e)
         return
-    response_url = (body or {}).get("response_url")
     respond = None
     if response_url:
         async def respond(**kwargs):
