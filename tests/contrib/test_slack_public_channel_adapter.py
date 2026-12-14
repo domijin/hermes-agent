@@ -6,7 +6,7 @@ public-channel UX on top of upstream behaviour:
 * config readers: ``ephemeral_intermediate_in_channels``, ``ephemeral_recipients``,
   ``approve_send_in_channels``, ``public_channels``, ``default_channel_policy``;
 * ``_channel_policy`` precedence (approve_send > ephemeral_intermediate > public_channels >
-  default_channel_policy);
+  1:1 DM ``D`` ids (always public) > default_channel_policy);
 * ``send()`` routing: cron sends stay public, ephemeral intermediates go out via
   ``chat.postEphemeral``, finals under an approval policy wait for an Approve/Deny click;
 * the ``hermes_send_approve`` / ``hermes_send_deny`` Block Kit handlers registered through
@@ -709,6 +709,87 @@ class TestDefaultPolicyFallThroughRouting:
         assert result.success is True
         client.chat_postMessage.assert_awaited()
         client.chat_postEphemeral.assert_not_awaited()
+
+
+class TestOneToOneDmExemption:
+    """1:1 DMs (``D`` ids) skip the approve-send flow; group DMs do not."""
+
+    DM = "DEXAMPLE1"
+    MPIM = "GEXAMPLE1"
+
+    def test_policy_dm_is_public_under_ephemeral_with_approval_default(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval",
+                           "ephemeral_recipients": [RECIPIENT]})
+        assert a._channel_policy(self.DM) == "public"
+        assert a._channel_policy(self.MPIM) == "ephemeral_with_approval"
+        assert a._channel_policy("COTHER") == "ephemeral_with_approval"
+
+    def test_explicit_list_still_beats_dm_exemption(self):
+        a = _make_adapter({"default_channel_policy": "public",
+                           "approve_send_in_channels": [self.DM]})
+        assert a._channel_policy(self.DM) == "ephemeral_with_approval"
+
+    @pytest.mark.asyncio
+    async def test_dm_final_posts_publicly_without_approval_prompt(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval",
+                           "ephemeral_recipients": [RECIPIENT]})
+        a._channel_team[self.DM] = "T1"
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        result = await asyncio.wait_for(
+            a.send(self.DM, "reply", metadata={"is_final": True}), timeout=5)
+
+        assert result.success is True
+        client.chat_postMessage.assert_awaited()
+        assert client.chat_postMessage.await_args.kwargs["channel"] == self.DM
+        client.chat_postEphemeral.assert_not_awaited()
+        assert not a._send_approval_events
+
+    @pytest.mark.asyncio
+    async def test_user_id_resolves_to_dm_then_posts_publicly(self):
+        """send() to a bare user id: ``_dm_target`` opens the DM, then the D id is exempt."""
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval",
+                           "ephemeral_recipients": [RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.conversations_open = AsyncMock(return_value={"channel": {"id": self.DM}})
+        client.chat_postEphemeral = AsyncMock()
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+        a._get_client = MagicMock(return_value=client)
+
+        result = await asyncio.wait_for(
+            a.send("UEXAMPLE9", "reply", metadata={"is_final": True}), timeout=5)
+
+        assert result.success is True
+        client.conversations_open.assert_awaited_once_with(users="UEXAMPLE9")
+        assert client.chat_postMessage.await_args.kwargs["channel"] == self.DM
+        client.chat_postEphemeral.assert_not_awaited()
+        assert not a._send_approval_events
+
+    def test_default_ephemeral_policy_also_exempts_dm(self):
+        """Pins the documented scope: no switch re-gates DMs under a non-public default."""
+        a = _make_adapter({"default_channel_policy": "ephemeral",
+                           "ephemeral_recipients": [RECIPIENT]})
+        assert a._channel_policy(self.DM) == "public"
+        assert a._channel_policy(self.MPIM) == "ephemeral"
+
+    @pytest.mark.asyncio
+    async def test_mpim_final_still_gated_and_not_posted_without_click(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval",
+                           "ephemeral_recipients": [RECIPIENT]})
+        a._channel_team[self.MPIM] = "T1"
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+
+        task = asyncio.ensure_future(a.send(self.MPIM, "reply", metadata={"is_final": True}))
+        await _click_when_prompted(a, _plugin_mod.DENY_ACTION_ID)
+        result = await asyncio.wait_for(task, timeout=5)
+
+        assert result.error == "user-denied"
+        client.chat_postEphemeral.assert_awaited()
+        client.chat_postMessage.assert_not_awaited()
 
 
 class TestCronDeliveryBypassesPolicy:

@@ -102,7 +102,8 @@ class PublicChannelSlackAdapter(SlackAdapter):
         return "public"
 
     def _channel_policy(self, chat_id: str) -> str:
-        """First match wins: approve_send > ephemeral_intermediate > public_channels > default.
+        """First match wins: approve_send > ephemeral_intermediate > public_channels > 1:1 DM
+        (``D`` id, always public) > default.
 
         Lists match regardless of ``is_final``; ``send()`` couples the approval gate to the
         turn-final send."""
@@ -111,6 +112,12 @@ class PublicChannelSlackAdapter(SlackAdapter):
         if chat_id in self._slack_ephemeral_intermediate_in_channels():
             return "ephemeral"
         if chat_id in self._slack_public_channels():
+            return "public"
+        # 1:1 DMs: the user opened the chat with the bot, so the reply is private by
+        # construction and there is nobody to protect with an approval prompt. Explicit
+        # lists above still win. send() has no channel_type, so use Slack's id prefix:
+        # ``D`` = 1:1 IM; group DMs are ``G``/``C`` and stay gated by the default policy.
+        if str(chat_id).startswith("D"):
             return "public"
         return self._slack_default_channel_policy()
 
