@@ -646,6 +646,110 @@ class TestApprovalTimeoutHardening:
             assert "buttons" in n["text"].lower()
 
 
+class TestApprovalPromptFanOut:
+    """The Approve/Deny prompt goes to every recipient concurrently under a bound. When no prompt
+    reached anyone, nobody can click, so the gate fails fast instead of holding the session for the
+    whole approval wait."""
+
+    def _gated(self, recipients=None):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval",
+                           "ephemeral_recipients": recipients or [RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+        return a, client
+
+    @pytest.mark.asyncio
+    async def test_no_prompt_delivered_fails_fast_instead_of_waiting(self):
+        a, client = self._gated()
+        client.chat_postEphemeral = AsyncMock(side_effect=RuntimeError("user_not_in_channel"))
+
+        # The default 600 s wait is in force: only a fail-fast path returns inside the bound.
+        decision = await asyncio.wait_for(a._await_send_decision("CPUB", "m"), timeout=2)
+
+        assert decision == "prompt-failed"
+        assert a._send_approval_events == {}
+        assert not _plugin_mod._PENDING_APPROVALS
+
+    @pytest.mark.asyncio
+    async def test_final_send_with_no_prompt_delivered_is_terminal_and_posts_nothing(self):
+        a, client = self._gated()
+        client.chat_postEphemeral = AsyncMock(side_effect=RuntimeError("user_not_in_channel"))
+
+        result = await asyncio.wait_for(
+            a.send("CPUB", "reply", metadata={"is_final": True}), timeout=2)
+
+        assert result.success is True  # terminal, like no-recipients
+        assert result.error == "approval-prompt-failed"
+        client.chat_postMessage.assert_not_awaited()
+        assert client.chat_postEphemeral.await_count == 1  # the failed prompt; no timeout notice
+
+    @pytest.mark.asyncio
+    async def test_hung_prompt_for_one_recipient_does_not_hold_the_gate(self, monkeypatch):
+        monkeypatch.setattr(_plugin_mod, "_PROMPT_TIMEOUT_SECONDS", 0.05, raising=False)
+        a, client = self._gated([RECIPIENT, OTHER_RECIPIENT])
+
+        async def hang_for_first(**kwargs):
+            if kwargs["user"] == RECIPIENT:
+                await asyncio.sleep(30)
+            return {"ok": True}
+
+        client.chat_postEphemeral = AsyncMock(side_effect=hang_for_first)
+        task = asyncio.ensure_future(a._await_send_decision("CPUB", "m", timeout=5.0))
+        await _click_when_prompted(a, _plugin_mod.APPROVE_ACTION_ID, user_id=OTHER_RECIPIENT)
+
+        assert await asyncio.wait_for(task, timeout=2) == "approved"
+        # Concurrent: the second recipient was prompted although the first call never returned.
+        prompted = {c.kwargs["user"] for c in client.chat_postEphemeral.await_args_list}
+        assert prompted == {RECIPIENT, OTHER_RECIPIENT}
+
+    @pytest.mark.asyncio
+    async def test_click_during_a_hung_prompt_is_honoured(self, monkeypatch):
+        """The prompt can reach Slack while its HTTP response hangs; a click on it still counts."""
+        monkeypatch.setattr(_plugin_mod, "_PROMPT_TIMEOUT_SECONDS", 0.2, raising=False)
+        a, client = self._gated()
+
+        async def hang(**kwargs):
+            await asyncio.sleep(30)
+
+        client.chat_postEphemeral = AsyncMock(side_effect=hang)
+        task = asyncio.ensure_future(a._await_send_decision("CPUB", "m", timeout=5.0))
+        await _click_when_prompted(a, _plugin_mod.DENY_ACTION_ID)
+
+        assert await asyncio.wait_for(task, timeout=2) == "denied"
+
+    @pytest.mark.asyncio
+    async def test_one_failed_prompt_still_waits_for_the_others(self):
+        a, client = self._gated([RECIPIENT, OTHER_RECIPIENT])
+
+        async def fail_first(**kwargs):
+            if kwargs["user"] == RECIPIENT:
+                raise RuntimeError("user_not_in_channel")
+            return {"ok": True}
+
+        client.chat_postEphemeral = AsyncMock(side_effect=fail_first)
+
+        assert await a._await_send_decision("CPUB", "m", timeout=0.05) == "timeout"
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_prompt_fan_out_propagates_and_cleans_up(self):
+        a, client = self._gated()
+        started = asyncio.Event()
+
+        async def hang(**kwargs):
+            started.set()
+            await asyncio.sleep(30)
+
+        client.chat_postEphemeral = AsyncMock(side_effect=hang)
+        task = asyncio.ensure_future(a._await_send_decision("CPUB", "m", timeout=5.0))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert a._send_approval_events == {}
+        assert not _plugin_mod._PENDING_APPROVALS
+
+
 class TestSendRouting:
     @pytest.mark.asyncio
     async def test_ephemeral_channel_does_not_post_public(self):
