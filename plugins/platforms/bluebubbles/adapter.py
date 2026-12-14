@@ -98,6 +98,7 @@ _TEXT_SEND_TIMEOUT = 180.0
 # The counter restarts at r:001 with the process and wraps 999 → 001.
 _ROUND_COUNTER = 0
 # Metadata keys marking a send that is not an interactive reply (cron ``job_id``, explicit opt-outs).
+# ``is_cron`` is a legacy alias still read for one transition release: live cron sends now carry only ``job_id``.
 _UNTAGGED_METADATA_KEYS = ("job_id", "no_session_id", "single_message", "is_cron")
 
 

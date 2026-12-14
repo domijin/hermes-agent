@@ -121,8 +121,8 @@ class PublicChannelSlackAdapter(SlackAdapter):
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         md = metadata or {}
         # Cron deliveries always post publicly: nobody is at the keyboard to approve them.
-        # Live cron sends carry ``is_cron: True``; in this release they also carry the cron
-        # ``job_id``, so a truthy ``job_id`` alone counts as cron too.
+        # Live cron sends are marked by the cron ``job_id`` (the only place upstream sets it on a send);
+        # ``is_cron`` is a legacy alias still read for one transition release.
         if md.get("is_cron") or md.get("job_id"):
             return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
 
