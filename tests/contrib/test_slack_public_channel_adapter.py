@@ -418,6 +418,234 @@ class TestSendApprovalRoundtrip:
 # send() routing
 # ===========================================================================
 
+class TestApprovalOutcomeReportedToLedger:
+    """The final send's ``SendResult`` feeds the delivery ledger: ``success=True`` marks the row
+    delivered (never redelivered), ``success=False`` marks it failed (bounded retry).
+
+    * Approve -> posted, success.
+    * Deny -> a human decision, terminal: success=True / ``user-denied`` (nothing to redeliver).
+    * Timeout -> nobody decided and nothing was posted: terminal like Deny (success=True, so the
+      ledger does not re-prompt), but with its own error ``approval-timeout`` and an ephemeral
+      notice to the recipients, so the drop is visible instead of silent.
+    * No recipients -> configuration error a retry cannot fix: stays terminal (success=True).
+    """
+
+    def _gated(self, **extra):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval",
+                           "ephemeral_recipients": [RECIPIENT], **extra})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+        return a, client
+
+    @pytest.mark.asyncio
+    async def test_decision_is_tri_state(self):
+        a, _ = self._gated()
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_approve"))
+            t = tg.create_task(a._await_send_decision("CPUB", "m", timeout=2.0))
+        assert t.result() == "approved"
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_click_when_prompted(a, "hermes_send_deny"))
+            t = tg.create_task(a._await_send_decision("CPUB", "m", timeout=2.0))
+        assert t.result() == "denied"
+        assert await a._await_send_decision("CPUB", "m", timeout=0.05) == "timeout"
+        assert a._send_approval_events == {}
+
+    @pytest.mark.asyncio
+    async def test_decision_no_recipients(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval"})
+        assert await a._await_send_decision("CPUB", "m", timeout=0.05) == "no-recipients"
+
+    @pytest.mark.asyncio
+    async def test_timeout_final_send_is_terminal_visible_and_posts_nothing(self):
+        a, client = self._gated()
+        a._approval_timeout_s = 0.05
+
+        result = await asyncio.wait_for(
+            a.send("CPUB", "reply", metadata={"is_final": True}), timeout=5)
+
+        assert result.success is True  # terminal: the ledger must not re-prompt
+        assert result.error == "approval-timeout"  # distinct from a human Deny
+        client.chat_postMessage.assert_not_awaited()
+        assert a._send_approval_events == {}
+
+    @pytest.mark.asyncio
+    async def test_timeout_notifies_recipients_ephemerally(self):
+        a, client = self._gated()
+        a._approval_timeout_s = 0.05
+
+        await asyncio.wait_for(a.send("CPUB", "reply", metadata={"is_final": True}), timeout=5)
+
+        # call 1 = the Approve/Deny prompt, last call = the plain-text notice
+        assert client.chat_postEphemeral.await_count == 2
+        notice = client.chat_postEphemeral.await_args.kwargs
+        assert notice["user"] == RECIPIENT and notice["channel"] == "CPUB"
+        assert "blocks" not in notice
+        assert "not posted" in notice["text"].lower() and "timed out" in notice["text"].lower()
+
+    @pytest.mark.asyncio
+    async def test_timeout_notice_failure_does_not_break_the_result(self):
+        a, client = self._gated()
+        a._approval_timeout_s = 0.05
+        client.chat_postEphemeral = AsyncMock(
+            side_effect=[{"ok": True}, RuntimeError("slack down")])
+
+        result = await asyncio.wait_for(
+            a.send("CPUB", "reply", metadata={"is_final": True}), timeout=5)
+
+        assert result.success is True and result.error == "approval-timeout"
+
+    @pytest.mark.asyncio
+    async def test_deny_sends_no_timeout_notice(self):
+        a, client = self._gated()
+        task = asyncio.ensure_future(a.send("CPUB", "reply", metadata={"is_final": True}))
+        await _click_when_prompted(a, _plugin_mod.DENY_ACTION_ID)
+        await asyncio.wait_for(task, timeout=5)
+        assert client.chat_postEphemeral.await_count == 1  # the prompt only
+
+    @pytest.mark.asyncio
+    async def test_deny_final_send_stays_terminal_success(self):
+        a, client = self._gated()
+        task = asyncio.ensure_future(a.send("CPUB", "reply", metadata={"is_final": True}))
+        await _click_when_prompted(a, _plugin_mod.DENY_ACTION_ID)
+        result = await asyncio.wait_for(task, timeout=5)
+
+        assert result.success is True
+        assert result.error == "user-denied"
+        client.chat_postMessage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_approve_final_send_posts(self):
+        a, client = self._gated()
+        task = asyncio.ensure_future(a.send("CPUB", "reply", metadata={"is_final": True}))
+        await _click_when_prompted(a, _plugin_mod.APPROVE_ACTION_ID)
+        result = await asyncio.wait_for(task, timeout=5)
+
+        assert result.success is True
+        client.chat_postMessage.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_recipients_final_send_stays_terminal_success(self):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval"})
+        client = a._team_clients["T1"]
+        client.chat_postMessage = AsyncMock()
+
+        result = await a.send("CPUB", "reply", metadata={"is_final": True})
+
+        assert result.success is True
+        assert result.error == "user-denied"
+        client.chat_postMessage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_wait_cleans_up_pending_state(self):
+        a, _ = self._gated()
+        task = asyncio.ensure_future(a.send("CPUB", "reply", metadata={"is_final": True}))
+        for _ in range(200):
+            if a._send_approval_events:
+                break
+            await asyncio.sleep(0.01)
+        assert a._send_approval_events
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert a._send_approval_events == {}
+        assert a._send_approval_results == {}
+        assert not _plugin_mod._PENDING_APPROVALS
+
+
+class TestApprovalTimeoutHardening:
+    """Review findings on the approval-timeout path: the Approve/timeout race, a bounded notice,
+    per-recipient notice routing, and fail-closed handling of a decision with no result."""
+
+    def _gated(self, recipients=None):
+        a = _make_adapter({"default_channel_policy": "ephemeral_with_approval",
+                           "ephemeral_recipients": recipients or [RECIPIENT]})
+        client = a._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+        client.chat_postMessage = AsyncMock(return_value={"ts": "1.2"})
+        return a, client
+
+    def test_default_approval_timeout_is_600s(self):
+        assert _make_adapter()._approval_timeout_s == 600.0
+
+    @pytest.mark.asyncio
+    async def test_approve_racing_the_deadline_is_approved_not_timeout(self, monkeypatch):
+        a, _ = self._gated()
+
+        async def racing_wait_for(aw, timeout):
+            aw.close()
+            (key,) = a._send_approval_events
+            a._send_approval_results[key] = True
+            a._send_approval_events[key].set()  # the click lands in the deadline's loop tick
+            raise TimeoutError
+
+        monkeypatch.setattr(asyncio, "wait_for", racing_wait_for)
+        assert await a._await_send_decision("CPUB", "m", timeout=1.0) == "approved"
+
+    @pytest.mark.asyncio
+    async def test_deny_racing_the_deadline_is_denied_not_timeout(self, monkeypatch):
+        a, _ = self._gated()
+
+        async def racing_wait_for(aw, timeout):
+            aw.close()
+            (key,) = a._send_approval_events
+            a._send_approval_results[key] = False
+            a._send_approval_events[key].set()
+            raise TimeoutError
+
+        monkeypatch.setattr(asyncio, "wait_for", racing_wait_for)
+        assert await a._await_send_decision("CPUB", "m", timeout=1.0) == "denied"
+
+    @pytest.mark.asyncio
+    async def test_event_set_without_a_result_fails_closed(self, monkeypatch):
+        a, _ = self._gated()
+
+        async def wait_for_sets_event_only(aw, timeout):
+            aw.close()
+            (key,) = a._send_approval_events
+            a._send_approval_events[key].set()
+
+        monkeypatch.setattr(asyncio, "wait_for", wait_for_sets_event_only)
+        assert await a._await_send_decision("CPUB", "m", timeout=1.0) == "denied"
+
+    @pytest.mark.asyncio
+    async def test_hanging_notice_does_not_hang_send(self, monkeypatch):
+        a, client = self._gated()
+        a._approval_timeout_s = 0.05
+        monkeypatch.setattr(_plugin_mod, "_NOTICE_TIMEOUT_SECONDS", 0.05)
+
+        async def prompt_then_hang(**kwargs):
+            if "blocks" in kwargs:
+                return {"ok": True}
+            await asyncio.sleep(30)
+
+        client.chat_postEphemeral = AsyncMock(side_effect=prompt_then_hang)
+
+        result = await asyncio.wait_for(
+            a.send("CPUB", "reply", metadata={"is_final": True}), timeout=3)
+
+        assert result.success is True and result.error == "approval-timeout"
+        client.chat_postMessage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_notice_reaches_every_recipient_in_the_thread_and_names_the_channel(self):
+        a, client = self._gated([RECIPIENT, OTHER_RECIPIENT])
+        a._approval_timeout_s = 0.05
+
+        await asyncio.wait_for(
+            a.send("CPUB", "reply", metadata={"is_final": True, "thread_id": "123.456"}),
+            timeout=5)
+
+        notices = [c.kwargs for c in client.chat_postEphemeral.await_args_list
+                   if "blocks" not in c.kwargs]
+        assert sorted(n["user"] for n in notices) == sorted([RECIPIENT, OTHER_RECIPIENT])
+        for n in notices:
+            assert n["thread_ts"] == "123.456"
+            assert "<#CPUB>" in n["text"]
+            assert "buttons" in n["text"].lower()
+
+
 class TestSendRouting:
     @pytest.mark.asyncio
     async def test_ephemeral_channel_does_not_post_public(self):

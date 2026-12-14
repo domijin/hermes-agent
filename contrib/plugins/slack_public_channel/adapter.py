@@ -31,6 +31,8 @@ APPROVE_ACTION_ID = "hermes_send_approve"
 DENY_ACTION_ID = "hermes_send_deny"
 _VALID_CHANNEL_POLICIES = ("public", "ephemeral", "ephemeral_with_approval")
 _PREVIEW_LIMIT = 2900  # a section block's text caps at 3000 chars
+_APPROVAL_TIMEOUT_SECONDS = 600.0
+_NOTICE_TIMEOUT_SECONDS = 10.0  # the timeout notice runs inline in send(); never let it hang
 
 # approval_key -> adapter awaiting that prompt. Plugin action handlers are module-level
 # callbacks wired into every SlackAdapter's AsyncApp (they receive no adapter), so a click is
@@ -64,6 +66,8 @@ class PublicChannelSlackAdapter(SlackAdapter):
         # Per-prompt Event + result keyed by approval_key; popped on resolution.
         self._send_approval_events: dict[str, asyncio.Event] = {}
         self._send_approval_results: dict[str, bool] = {}
+        # How long a final send waits for an Approve/Deny click before giving up.
+        self._approval_timeout_s = _APPROVAL_TIMEOUT_SECONDS
 
     # ------------------------------------------------------------------ config readers
 
@@ -150,7 +154,16 @@ class PublicChannelSlackAdapter(SlackAdapter):
             return await self._send_ephemeral_to_recipients(chat_id, content, metadata)
         # ephemeral_with_approval
         if md.get("is_final"):
-            if not await self._send_await_send_approval(chat_id, content, metadata):
+            decision = await self._await_send_decision(chat_id, content, metadata)
+            if decision == "timeout":
+                # Nobody decided and nothing was posted. Terminal like Deny (success=True, so the
+                # delivery ledger does not re-prompt the approver), but not silent: the result
+                # carries its own error and the recipients get a notice.
+                await self._notify_approval_timeout(chat_id, metadata)
+                return SendResult(success=True, message_id=None, error="approval-timeout")
+            if decision != "approved":
+                # Deny is a human decision and no-recipients is a config error a retry cannot
+                # fix: both stay terminal.
                 return SendResult(success=True, message_id=None, error="user-denied")
             return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
         # Intermediate: ephemeral, except the legacy approve-only channel (in
@@ -189,17 +202,27 @@ class PublicChannelSlackAdapter(SlackAdapter):
 
     async def _send_await_send_approval(
         self, chat_id: str, content: str, metadata: Optional[dict[str, Any]] = None,
-        timeout: float = 600.0,
+        timeout: Optional[float] = None,
     ) -> bool:
+        """Bool view of ``_await_send_decision``: True only on Approve."""
+        return await self._await_send_decision(chat_id, content, metadata, timeout) == "approved"
+
+    async def _await_send_decision(
+        self, chat_id: str, content: str, metadata: Optional[dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> str:
         """Show recipients an ephemeral Approve/Deny prompt and wait for a click.
 
-        True on Approve; False on Deny, timeout, or no recipients configured."""
+        Returns ``"approved"``, ``"denied"``, ``"timeout"`` (nobody clicked in time) or
+        ``"no-recipients"`` (nobody could be asked)."""
+        if timeout is None:
+            timeout = self._approval_timeout_s
         recipients = self._slack_ephemeral_recipients()
         if not recipients:
             logger.warning(
                 "[Slack] %s needs send approval but ephemeral_recipients is empty; denying.",
                 chat_id)
-            return False
+            return "no-recipients"
 
         preview = content if len(content) <= _PREVIEW_LIMIT else content[:_PREVIEW_LIMIT] + "..."
         thread_ts = self._resolve_thread_ts(None, metadata)
@@ -235,15 +258,44 @@ class PublicChannelSlackAdapter(SlackAdapter):
                 except Exception as e:
                     logger.warning("[Slack] approval prompt failed for %s: %s", user_id, e)
             await asyncio.wait_for(event.wait(), timeout=timeout)
-            return bool(self._send_approval_results.get(approval_key, False))
+            return "approved" if self._send_approval_results.get(approval_key, False) else "denied"
         except TimeoutError:
+            if event.is_set():
+                # A click landed in the same loop tick as the deadline; honour the click.
+                return "approved" if self._send_approval_results.get(approval_key, False) else "denied"
             logger.warning(
-                "[Slack] send approval timed out after %.0fs for %s; denying.", timeout, chat_id)
-            return False
+                "[Slack] send approval timed out after %.0fs for %s; not posting.", timeout, chat_id)
+            return "timeout"
         finally:
             self._send_approval_events.pop(approval_key, None)
             self._send_approval_results.pop(approval_key, None)
             _PENDING_APPROVALS.pop(approval_key, None)
+
+    async def _notify_approval_timeout(
+        self, chat_id: str, metadata: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Best-effort ephemeral notice that a reply timed out unapproved and was not posted.
+
+        Runs inline in ``send()``, so the whole fan-out is bounded by ``_NOTICE_TIMEOUT_SECONDS``;
+        a slow or failing Slack call is logged and swallowed."""
+        thread_ts = self._resolve_thread_ts(None, metadata)
+        text = (f":hourglass: Approval for <#{chat_id}> timed out; the reply was not posted. "
+                "The Approve/Deny buttons above no longer work.")
+
+        async def _one(user_id: str) -> None:
+            kwargs: dict[str, Any] = {"channel": chat_id, "user": user_id, "text": text}
+            if thread_ts:
+                kwargs["thread_ts"] = thread_ts
+            try:
+                await self._client_for(chat_id, metadata).chat_postEphemeral(**kwargs)
+            except Exception as e:
+                logger.warning("[Slack] approval-timeout notice failed for %s: %s", user_id, e)
+
+        try:
+            async with asyncio.timeout(_NOTICE_TIMEOUT_SECONDS):
+                await asyncio.gather(*(_one(u) for u in self._slack_ephemeral_recipients()))
+        except TimeoutError:
+            logger.warning("[Slack] approval-timeout notice for %s timed out; skipped.", chat_id)
 
     async def _handle_send_approval_action(self, ack, body, action, respond=None) -> None:
         """Resolve the prompt named by the button's ``value``, then replace the prompt with
