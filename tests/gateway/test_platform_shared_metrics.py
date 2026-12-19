@@ -24,6 +24,10 @@ def rows(monkeypatch):
     monkeypatch.setattr(rsm, "record_process_mark",
                         lambda mark, data: got.append((mark, dict(data), str(get_hermes_home()))))
     monkeypatch.setattr("gateway.platforms.base.random.uniform", lambda *_: 0.0)
+    # Constant clock: reply-latency buckets must not depend on runner load. Replace the
+    # module's ``time`` binding (it only uses monotonic); patching ``time.monotonic``
+    # itself would also freeze asyncio's event loop.
+    monkeypatch.setattr(smg, "time", SimpleNamespace(monotonic=lambda: 1000.0))
     smg._reply_clocks.clear()
     smg._chat_homes.clear()
     smg._failing_connects.clear()
