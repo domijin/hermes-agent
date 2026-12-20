@@ -7,9 +7,25 @@ methods so a subclass (the local session adapter) can opt out of ledgering.
 """
 import asyncio
 import logging
+import weakref
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger("gateway.platforms.base")
+
+# Session tasks cancelled through ``cancel_session_processing`` (/stop, /new, /reset). A final send
+# such a cancel interrupts is settled, not left 'attempting': the user abandoned the turn, so the next
+# boot must not redeliver it as "the gateway restarted during delivery". A shutdown or adapter-teardown
+# cancel is not marked and keeps the crash semantics (the row waits for the boot sweep).
+SESSION_CANCELLED_ERROR = "session-cancelled"
+_SESSION_CANCELLED: "weakref.WeakSet[asyncio.Task]" = weakref.WeakSet()
+
+
+def mark_session_cancel(task: Any) -> None:
+    """Record that ``task`` is being cancelled because its session's turn was abandoned."""
+    try:
+        _SESSION_CANCELLED.add(task)
+    except TypeError:  # a test's non-Task sentinel
+        pass
 
 
 async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_content: str,
@@ -20,10 +36,26 @@ async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_conten
     delivery_adapter = adapter._final_delivery_adapter(event.source)
     obligation_id = await adapter._record_delivery_obligation(
         event, session_key, text_content, delivery_adapter, is_ephemeral_response)
-    result = await send(delivery_adapter, obligation_id)
+    try:
+        result = await send(delivery_adapter, obligation_id)
+    except asyncio.CancelledError:
+        if obligation_id is not None and asyncio.current_task() in _SESSION_CANCELLED:
+            await _settle_session_cancelled(obligation_id)
+        raise
     if obligation_id is not None:
         await adapter._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
     return result, delivery_adapter
+
+
+async def _settle_session_cancelled(obligation_id: str) -> None:
+    """Settle a final the session cancel interrupted (best-effort): ``delivered`` with
+    ``last_error='session-cancelled'``. The send may or may not have reached the platform; either
+    way the user does not want it sent again."""
+    try:
+        from gateway.delivery_ledger import mark_delivered
+        await asyncio.to_thread(mark_delivered, obligation_id, SESSION_CANCELLED_ERROR)
+    except Exception:
+        logger.debug("delivery ledger cancel settle failed", exc_info=True)
 
 
 async def ledger_attempted(adapter: Any, event: Any, session_key: str, text: str, error: str) -> bool:
