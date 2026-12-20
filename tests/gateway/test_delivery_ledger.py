@@ -366,6 +366,21 @@ class TestRuntimeFailedSweep:
         assert _row("ob-1")["state"] == "abandoned"
 
 
+class TestDeliveredWithReason:
+    """``mark_delivered(error=...)``: a settled send that showed nothing keeps why."""
+
+    def test_reason_is_kept_on_the_delivered_row(self):
+        _record()
+        dl.mark_delivered("ob-1", "approval-timeout")
+        assert (_row("ob-1")["state"], _row("ob-1")["last_error"]) == ("delivered", "approval-timeout")
+
+    def test_plain_delivery_still_clears_the_error(self):
+        _record()
+        dl.mark_failed("ob-1", "send_path_degraded")
+        dl.mark_delivered("ob-1")
+        assert (_row("ob-1")["state"], _row("ob-1")["last_error"]) == ("delivered", None)
+
+
 class TestPrune:
     def test_old_delivered_rows_pruned(self):
         _record()
@@ -407,6 +422,17 @@ class TestGatewayRedeliverySweep:
             return_value=MagicMock(success=success, error="" if success else "nope")
         )
         return adapter
+
+    @pytest.mark.asyncio
+    async def test_redelivery_that_showed_nothing_keeps_its_reason(self):
+        _record()
+        _orphan("ob-1")
+        adapter = MagicMock()
+        adapter.send = AsyncMock(return_value=MagicMock(success=True, error="user-denied"))
+        runner = self._runner(adapter)
+
+        assert await runner._redeliver_pending_obligations() == 1
+        assert (_row("ob-1")["state"], _row("ob-1")["last_error"]) == ("delivered", "user-denied")
 
     @pytest.mark.asyncio
     async def test_pending_redelivers_plain_and_clears_resume(self):

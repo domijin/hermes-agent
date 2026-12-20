@@ -127,6 +127,20 @@ class TestProducerHook:
         assert rows[0][2] == "final answer"
 
     @pytest.mark.asyncio
+    async def test_settled_send_that_showed_nothing_keeps_its_reason(self):
+        """A send that settles the obligation without showing the reply (an approval gate's
+        timeout or Deny: ``success=True`` with an ``error``) is delivered, never retried, but the
+        row keeps why, so a dropped reply is visible in the ledger."""
+        adapter = _Adapter()
+        adapter.send = AsyncMock(return_value=SendResult(
+            success=True, message_id=None, error="approval-timeout"))
+        await _run(adapter, _event())
+
+        with _holder()._read_ctx() as conn:
+            row = conn.execute("SELECT state, last_error FROM delivery_obligations").fetchone()
+        assert tuple(row) == ("delivered", "approval-timeout")
+
+    @pytest.mark.asyncio
     async def test_send_failure_leaves_failed_row(self):
         adapter = _Adapter()
         adapter.send = AsyncMock(

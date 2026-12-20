@@ -159,8 +159,8 @@ class DeliveryObligationVerbs:
     def mark_obligation_attempting(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, "attempting")
 
-    def mark_obligation_delivered(self, *, obligation_id: str) -> None:
-        self._update_state(obligation_id, "delivered")
+    def mark_obligation_delivered(self, *, obligation_id: str, error: str = '') -> None:
+        self._update_state(obligation_id, "delivered", error=error)
 
     def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
         self._update_state(obligation_id, "failed", error=error)

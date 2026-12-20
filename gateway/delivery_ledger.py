@@ -263,9 +263,11 @@ def mark_attempting(obligation_id: str) -> None:
         store.coordination.mark_obligation_attempting(obligation_id=obligation_id)
 
 
-def mark_delivered(obligation_id: str) -> None:
+def mark_delivered(obligation_id: str, error: str = "") -> None:
+    """Settle the row; ``error`` says why a successful send showed nothing (an approval gate's
+    ``approval-timeout`` or ``user-denied``), so a dropped reply stays visible in the ledger."""
     with _DB_LOCK, _store() as store:
-        store.coordination.mark_obligation_delivered(obligation_id=obligation_id)
+        store.coordination.mark_obligation_delivered(obligation_id=obligation_id, error=error)
 
 
 def mark_failed(obligation_id: str, error: str = "") -> None:

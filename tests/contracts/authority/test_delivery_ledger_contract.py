@@ -46,6 +46,16 @@ def test_flood_policy_helpers():
     assert flood_not_before(None, "flood_control:junk") == 60.0
 
 
+def test_delivered_with_a_reason_is_settled(backend, scope_a, clock):
+    # CONTRACT: ``mark_obligation_delivered`` takes an optional ``error`` (why a settled send showed
+    # nothing); the row is delivered all the same: no owner to probe, never claimed or retried.
+    coord = backend.open(scope_a).coordination
+    record(coord, "o-gated")
+    coord.mark_obligation_delivered(obligation_id="o-gated", error="approval-timeout")
+    assert coord.list_obligation_owners() == frozenset()
+    assert coord.sweep_recoverable_obligations(owner=ME, dead_owners=DEAD) == ()
+
+
 def test_owners_and_failed_rows_are_read_by_exact_stamp(backend, scope_a, clock):
     coord = backend.open(scope_a).coordination
     record(coord, "o-pending")
