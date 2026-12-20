@@ -597,8 +597,9 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """State ``attempting``, ``updated_at`` now, error cleared."""
         ...
 
-    def mark_obligation_delivered(self, *, obligation_id: str) -> None:
-        """State ``delivered``, ``updated_at`` now, error cleared."""
+    def mark_obligation_delivered(self, *, obligation_id: str, error: str = '') -> None:
+        """State ``delivered``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL (why a
+        settled send showed nothing; never read by a sweep)."""
         ...
 
     def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
