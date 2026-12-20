@@ -238,3 +238,54 @@ class TestProducerHook:
         claimed = dl.sweep_recoverable()
         assert len(claimed) == 1
         assert claimed[0]["needs_marker"] is True
+
+
+class TestCancelledFinalSend:
+    """A final send interrupted by a cancel. ``/stop``, ``/new`` and ``/reset`` reach the session
+    through ``cancel_session_processing``: the user abandoned the turn, so the row is settled
+    (``session-cancelled``) instead of being left ``attempting`` for the next boot to redeliver as
+    "the gateway restarted during delivery". A shutdown cancel keeps the crash semantics."""
+
+    SESSION_KEY = "agent:main:slack:channel:C1"
+
+    async def _start_blocked_final(self, adapter):
+        """Start a turn whose final send blocks (an approval gate waiting for a click)."""
+        entered = asyncio.Event()
+
+        async def _blocked_send(chat_id, content, reply_to=None, metadata=None):
+            entered.set()
+            await asyncio.sleep(30)
+
+        adapter.send = _blocked_send
+        adapter._message_handler = AsyncMock(return_value="final answer")
+        assert adapter._start_session_processing(_event(), self.SESSION_KEY)
+        task = adapter._session_tasks[self.SESSION_KEY]
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        return task
+
+    @staticmethod
+    def _state():
+        with _holder()._read_ctx() as conn:
+            return tuple(conn.execute("SELECT state, last_error FROM delivery_obligations").fetchone())
+
+    @pytest.mark.asyncio
+    async def test_session_cancel_settles_the_row_instead_of_leaving_it_attempting(self):
+        adapter = _Adapter()
+        task = await self._start_blocked_final(adapter)
+
+        await adapter.cancel_session_processing(
+            self.SESSION_KEY, release_guard=False, discard_pending=False)
+
+        assert task.cancelled()  # the cancel still propagates
+        assert self._state() == ("delivered", "session-cancelled")
+        assert dl.sweep_recoverable() == []
+
+    @pytest.mark.asyncio
+    async def test_shutdown_cancel_keeps_the_row_for_boot_redelivery(self):
+        adapter = _Adapter()
+        task = await self._start_blocked_final(adapter)
+
+        await adapter.cancel_background_tasks()
+
+        assert task.cancelled()
+        assert self._state() == ("attempting", None)
